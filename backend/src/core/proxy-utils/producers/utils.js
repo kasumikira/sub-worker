@@ -33,6 +33,10 @@ export function isPresent(obj, attr) {
     return typeof data !== 'undefined' && data !== null;
 }
 
+export function quoteProxyValue(value) {
+    return `"${String(value).replace(/["\\]/g, '\\$&')}"`;
+}
+
 export function supportsVlessTransportSecurity(proxy) {
     const { network, flow, encryption } = proxy;
     const reality = proxy['reality-opts'];
@@ -44,6 +48,15 @@ export function supportsVlessTransportSecurity(proxy) {
 
     const encrypted = isNotBlank(encryption) && encryption.trim() !== 'none';
     return encrypted || (secure && !['ws', 'xhttp'].includes(network));
+}
+
+export function isTrojanGrpcH2c(proxy) {
+    return (
+        proxy.type === 'trojan' &&
+        proxy.network === 'grpc' &&
+        proxy.tls === false &&
+        !proxy['reality-opts']
+    );
 }
 
 export function supportsTrustTunnelClientRandomAuth(proxy, targetPlatform) {

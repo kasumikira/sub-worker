@@ -1,4 +1,5 @@
 import _ from 'lodash';
+import { isNotBlank } from '@/utils';
 import {
     normalizeXhttpIntegerValue,
     normalizeXhttpNonNegativeRange,
@@ -71,16 +72,53 @@ export const LOON_XHTTP_FIELDS = {
     ),
 };
 
-export function validateLoonXhttpXmux(opts) {
+function splitAlpn(value) {
+    return String(value ?? '')
+        .split(',')
+        .map((protocol) => protocol.trim())
+        .filter(Boolean);
+}
+
+export function getLoonXhttpAlpnSettings(endpoint, isDownload = false) {
+    const configured = splitAlpn(endpoint.alpn);
+    const protocols = configured.filter((protocol) =>
+        ['http/1.1', 'h2', 'h3'].includes(protocol),
+    );
+    if (configured.length && !protocols.length) {
+        const field = isDownload ? 'xhttp-download-alpn' : 'XHTTP alpn';
+        throw new Error(`Loon ${field} must include http/1.1, h2 or h3`);
+    }
+
+    const singleProtocol = protocols.length === 1 ? protocols[0] : undefined;
+    if (isNotBlank(endpoint['reality-opts']?.['public-key'])) {
+        return { protocols, httpVersion: 'h2' };
+    }
+    if (
+        (!isDownload && endpoint.type === 'trojan') ||
+        [true, 'true'].includes(endpoint.tls)
+    ) {
+        return { protocols, httpVersion: singleProtocol ?? 'h2' };
+    }
+    if (!isDownload && singleProtocol === 'h3') {
+        throw new Error('Loon XHTTP upload with alpn=h3 requires TLS');
+    }
+    return { protocols, httpVersion: 'http/1.1' };
+}
+
+export function validateLoonXhttpXmux(opts, uploadVersion, downloadVersion) {
     if (!opts) return;
 
-    for (const prefix of ['', 'download-']) {
-        const getOption = (key) =>
-            _.get(opts, LOON_XHTTP_FIELDS[`${prefix}${key}`]);
+    for (const [prefix, endpoint, httpVersion] of [
+        ['', opts, uploadVersion],
+        ['download-', opts['download-settings'], downloadVersion],
+    ]) {
+        if (!endpoint) continue;
 
-        for (const key of Object.keys(XMUX_FIELDS)) {
-            const value = getOption(key);
+        let hasXmux = false;
+        for (const [key, path] of Object.entries(XMUX_FIELDS)) {
+            const value = _.get(endpoint, path);
             if (value == null) continue;
+            hasXmux = true;
 
             const isKeepalive = key === 'xmux-http-keepalive-secs';
             const normalized = isKeepalive
@@ -96,15 +134,19 @@ export function validateLoonXhttpXmux(opts) {
             }
         }
 
-        const maxConcurrency = getOption('xmux-max-concurrency');
-        const maxConnections = getOption('xmux-max-connections');
+        if (httpVersion === 'h2') continue;
+        // An HTTP/3 download inherits the whole uplink XMUX group unless it sets its own.
+        const inheritsXmux =
+            prefix === 'download-' && httpVersion === 'h3' && !hasXmux;
+        const reuse = (inheritsXmux ? opts : endpoint)['reuse-settings'];
         if (
-            normalizeXhttpPositiveRange(maxConcurrency) != null &&
-            normalizeXhttpPositiveRange(maxConnections) != null
+            normalizeXhttpPositiveRange(reuse?.['max-concurrency']) != null &&
+            normalizeXhttpPositiveRange(reuse?.['max-connections']) != null
         ) {
             const optionPrefix = `xhttp-${prefix}xmux`;
+            const source = inheritsXmux ? ' (inherited from the upload)' : '';
             throw new Error(
-                `Loon ${optionPrefix}-max-concurrency and ${optionPrefix}-max-connections cannot both be positive`,
+                `Loon ${optionPrefix}-max-concurrency and ${optionPrefix}-max-connections cannot both be positive for ${httpVersion}${source}`,
             );
         }
     }
@@ -144,7 +186,8 @@ export function setLoonXhttpOption(opts, key, value) {
             value = normalizeXhttpIntegerValue(value) ?? value;
             break;
         case 'alpn':
-            value = [value];
+            value = splitAlpn(value);
+            if (!value.length) return;
             break;
     }
     _.set(opts, LOON_XHTTP_FIELDS[key], value);
