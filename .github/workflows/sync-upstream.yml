@@ -20,7 +20,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
         with:
-          token: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
           ref: dev
           fetch-depth: 0
 
@@ -47,7 +46,7 @@ jobs:
       - name: Create or update pull request
         if: steps.push_upstream.outputs.pushed == 'true'
         env:
-          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           head="sync/upstream-master"
