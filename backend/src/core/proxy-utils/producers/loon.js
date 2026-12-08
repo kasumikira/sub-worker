@@ -5,7 +5,13 @@ import _ from 'lodash';
 import { isPresent, Result } from './utils';
 import { getIfNotBlank, isIPv4, isIPv6, isPlainObject } from '@/utils';
 import $ from '@/core/app';
-import { LOON_XHTTP_FIELDS, validateLoonXhttpXmux } from '../loon-xhttp';
+import { getLoonGrpcSettings } from '../loon-grpc';
+import {
+    getLoonXhttpAlpnSettings,
+    LOON_XHTTP_FIELDS,
+    validateLoonXhttpXmux,
+} from '../loon-xhttp';
+import { validateMieruTrafficPattern } from '../mieru-traffic-pattern';
 import { formatLoonVmessSecurity } from '../vmess-security';
 import { normalizeXhttpIntegerValue } from '../xhttp-utils';
 
@@ -82,8 +88,8 @@ function appendTlsProfile(result, proxy) {
     if (tlsProfile) result.append(`,tls-profile=${tlsProfile}`);
 }
 
-function appendAlpn(result, proxy, isXhttp = false) {
-    const alpn = isXhttp ? getLoonXhttpAlpn(proxy) : getLoonAlpn(proxy);
+function appendAlpn(result, proxy) {
+    const alpn = getLoonAlpn(proxy);
     if (alpn) result.append(`,alpn="${alpn}"`);
 }
 
@@ -95,13 +101,32 @@ function formatLoonValue(value, quoted = false) {
     return quoted || !text || /[,\s]/.test(text) ? `"${text}"` : text;
 }
 
+function appendGrpc(result, proxy) {
+    const alpn = getLoonAlpn(proxy);
+    const { tls, maxStreams } = getLoonGrpcSettings(proxy, alpn);
+    const grpc = proxy['grpc-opts'];
+    result.append(',transport=grpc');
+    for (const [key, value] of [
+        ['grpc-service-name', grpc?.['grpc-service-name']],
+        ['grpc-mode', grpc?.['_grpc-type']],
+        ['grpc-mux-max-streams', maxStreams],
+        ['host', grpc?.['_grpc-authority']],
+    ]) {
+        if (value != null) result.append(`,${key}=${formatLoonValue(value)}`);
+    }
+    result.append(`,over-tls=${tls}`);
+    if (alpn) result.append(`,alpn="${alpn}"`);
+}
+
 function appendXhttp(result, proxy) {
     const xhttp = proxy['xhttp-opts'];
     const download = xhttp?.['download-settings'];
     if (download?.plugin || download?.['shadow-tls-opts']) {
         throw new Error('Loon XHTTP download-settings do not support plugins');
     }
-    validateLoonXhttpXmux(xhttp);
+    const { protocols, httpVersion } = getLoonXhttpAlpnSettings(proxy);
+    const downloadAlpn = download && getLoonXhttpAlpnSettings(download, true);
+    validateLoonXhttpXmux(xhttp, httpVersion, downloadAlpn?.httpVersion);
 
     let options = xhttp;
     if (download) {
@@ -133,8 +158,6 @@ function appendXhttp(result, proxy) {
             );
         }
 
-        const alpn = getLoonXhttpAlpn(download, true);
-
         const fingerprint = download.fingerprint ?? download['tls-fingerprint'];
         const pubkeyFingerprint = download['tls-pubkey-sha256'];
         const skipCertVerify = download['skip-cert-verify'];
@@ -156,7 +179,7 @@ function appendXhttp(result, proxy) {
                 server: server.trim(),
                 port,
                 host: getXhttpHost(download),
-                alpn: alpn || undefined,
+                alpn: downloadAlpn.protocols.join(',') || undefined,
                 servername: download.servername ?? download.sni,
                 fingerprint: hasReality ? undefined : fingerprint,
                 'tls-pubkey-sha256': hasReality ? undefined : pubkeyFingerprint,
@@ -173,10 +196,12 @@ function appendXhttp(result, proxy) {
     ]) {
         if (value != null) result.append(`,${key}=${formatLoonValue(value)}`);
     }
+    if (protocols.length) result.append(`,alpn="${protocols.join(',')}"`);
     for (const [key, field] of Object.entries(LOON_XHTTP_FIELDS)) {
         const value = _.get(options, field);
-        if (value != null)
-            result.append(`,xhttp-${key}=${formatLoonValue(value)}`);
+        if (value == null) continue;
+        const formatted = formatLoonValue(value, key === 'download-alpn');
+        result.append(`,xhttp-${key}=${formatted}`);
     }
     for (const [option, headers] of [
         ['xhttp-header', xhttp?.headers],
@@ -254,34 +279,6 @@ function getLoonAlpn(proxy) {
         .map((item) => `${item}`.trim())
         .filter((item) => item !== '')
         .join(',');
-}
-
-function getLoonXhttpAlpn(endpoint, isDownload = false) {
-    const alpn = getLoonAlpn(endpoint);
-    if (!alpn) return alpn;
-    if (alpn.includes(',')) {
-        const scope = isDownload ? ' download' : '';
-        throw new Error(`Loon XHTTP${scope} supports only a single ALPN`);
-    }
-
-    const hasReality = Boolean(endpoint['reality-opts']?.['public-key']);
-    const hasTls =
-        (!isDownload && endpoint.type === 'trojan') ||
-        [true, 'true'].includes(endpoint.tls);
-    const allowed = hasReality
-        ? ['h2']
-        : hasTls
-        ? ['http/1.1', 'h2', 'h3']
-        : ['http/1.1'];
-    if (!allowed.includes(alpn)) {
-        const field = isDownload ? 'xhttp-download-alpn' : 'XHTTP alpn';
-        throw new Error(
-            `Loon ${field} must be ${allowed.join(
-                ' or ',
-            )} for the configured security`,
-        );
-    }
-    return alpn;
 }
 
 function getLoonTlsProfile(proxy) {
@@ -487,6 +484,7 @@ function snell(proxy) {
 
 function trojan(proxy) {
     const isReality = !!proxy['reality-opts'];
+    const isGrpc = proxy.network === 'grpc';
     const isXhttp = proxy.network === 'xhttp';
     const result = new Result(proxy);
     result.append(
@@ -507,6 +505,8 @@ function trojan(proxy) {
                 `,host=${proxy['ws-opts']?.headers?.Host}`,
                 'ws-opts.headers.Host',
             );
+        } else if (isGrpc) {
+            appendGrpc(result, proxy);
         } else if (isXhttp) {
             appendXhttp(result, proxy);
         } else {
@@ -520,14 +520,14 @@ function trojan(proxy) {
         'skip-cert-verify',
     );
     appendTlsProfile(result, proxy);
-    appendAlpn(result, proxy, isXhttp);
+    if (!isGrpc && !isXhttp) appendAlpn(result, proxy);
 
     if (isReality) {
         appendReality(result, proxy);
     } else {
         // sni
         result.appendIfPresent(
-            `,${isXhttp ? 'sni' : 'tls-name'}=${proxy.sni}`,
+            `,${isGrpc || isXhttp ? 'sni' : 'tls-name'}=${proxy.sni}`,
             'sni',
         );
         result.appendIfPresent(
@@ -624,6 +624,7 @@ function anytls(proxy) {
 
 function vmess(proxy) {
     const isReality = !!proxy['reality-opts'];
+    const isGrpc = proxy.network === 'grpc';
     const isXhttp = proxy.network === 'xhttp';
     const security = formatLoonVmessSecurity(proxy.cipher);
 
@@ -658,6 +659,8 @@ function vmess(proxy) {
                 `,host=${Array.isArray(httpHost) ? httpHost[0] : httpHost}`,
                 'http-opts.headers.Host',
             );
+        } else if (isGrpc) {
+            appendGrpc(result, proxy);
         } else if (isXhttp) {
             appendXhttp(result, proxy);
         } else {
@@ -668,7 +671,7 @@ function vmess(proxy) {
     }
 
     // tls
-    result.appendIfPresent(`,over-tls=${proxy.tls}`, 'tls');
+    if (!isGrpc) result.appendIfPresent(`,over-tls=${proxy.tls}`, 'tls');
 
     // tls verification
     result.appendIfPresent(
@@ -676,14 +679,16 @@ function vmess(proxy) {
         'skip-cert-verify',
     );
     if (proxy.tls || isReality) appendTlsProfile(result, proxy);
-    if (proxy.tls || isReality || isXhttp) appendAlpn(result, proxy, isXhttp);
+    if (!isGrpc && !isXhttp && (proxy.tls || isReality)) {
+        appendAlpn(result, proxy);
+    }
 
     if (isReality) {
         appendReality(result, proxy);
     } else {
         // sni
         result.appendIfPresent(
-            `,${isXhttp ? 'sni' : 'tls-name'}=${proxy.sni}`,
+            `,${isGrpc || isXhttp ? 'sni' : 'tls-name'}=${proxy.sni}`,
             'sni',
         );
         result.appendIfPresent(
@@ -699,9 +704,11 @@ function vmess(proxy) {
     // AEAD
     let alterId = proxy.alterId;
     if (isPresent(proxy, 'aead')) alterId = proxy.aead ? 0 : 1;
-    if (isXhttp) {
-        alterId ??= 0;
-        if (Number(alterId) !== 0) throw new Error('VMess XHTTP requires AEAD');
+    if (isGrpc || isXhttp) {
+        if (Number(alterId ?? 0) !== 0) {
+            throw new Error(`VMess ${isGrpc ? 'gRPC' : 'XHTTP'} requires AEAD`);
+        }
+        alterId = 0;
     }
     result.append(`,alterId=${alterId}`);
 
@@ -774,6 +781,7 @@ function vless(proxy) {
     const isXtls = !!proxy.flow;
     const reality = proxy['reality-opts'];
     const isReality = Boolean(getIfNotBlank(reality?.['public-key']));
+    const isGrpc = proxy.network === 'grpc';
     const isXhttp = proxy.network === 'xhttp';
     const isTcp = (proxy.network ?? 'tcp') === 'tcp';
     const isSecure = isReality || [true, 'true'].includes(proxy.tls);
@@ -825,6 +833,8 @@ function vless(proxy) {
                 `,host=${Array.isArray(httpHost) ? httpHost[0] : httpHost}`,
                 'http-opts.headers.Host',
             );
+        } else if (isGrpc) {
+            appendGrpc(result, proxy);
         } else if (isXhttp) {
             appendXhttp(result, proxy);
         } else {
@@ -835,7 +845,7 @@ function vless(proxy) {
     }
 
     // tls
-    result.appendIfPresent(`,over-tls=${proxy.tls}`, 'tls');
+    if (!isGrpc) result.appendIfPresent(`,over-tls=${proxy.tls}`, 'tls');
 
     // tls verification
     result.appendIfPresent(
@@ -843,8 +853,9 @@ function vless(proxy) {
         'skip-cert-verify',
     );
     if (proxy.tls || isReality || isXtls) appendTlsProfile(result, proxy);
-    if (proxy.tls || isReality || isXtls || isXhttp)
-        appendAlpn(result, proxy, isXhttp);
+    if (!isGrpc && !isXhttp && (proxy.tls || isReality || isXtls)) {
+        appendAlpn(result, proxy);
+    }
 
     appendVlessEncryption(result, proxy.encryption);
     if (isXtls) result.append(`,flow=${proxy.flow}`);
@@ -853,7 +864,7 @@ function vless(proxy) {
     } else {
         // sni
         result.appendIfPresent(
-            `,${isXhttp ? 'sni' : 'tls-name'}=${proxy.sni}`,
+            `,${isGrpc || isXhttp ? 'sni' : 'tls-name'}=${proxy.sni}`,
             'sni',
         );
         result.appendIfPresent(
@@ -1120,14 +1131,26 @@ function mieru(proxy) {
             `,block-quic=${blockQuic === 'on' || blockQuic === true}`,
         );
     }
+    const trafficPattern = proxy['traffic-pattern'];
+    if (trafficPattern != null && trafficPattern !== '') {
+        validateMieruTrafficPattern(trafficPattern);
+        result.append(`,traffic-pattern=${trafficPattern}`);
+    }
     const ipVersion = ipVersions[proxy['ip-version']] || proxy['ip-version'];
     result.appendIfPresent(`,ip-mode=${ipVersion}`, 'ip-version');
     return result.toString();
 }
 
 function hysteria2(proxy) {
-    if (proxy['obfs-password'] && proxy.obfs != 'salamander') {
-        throw new Error(`only salamander obfs is supported`);
+    const obfs = proxy.obfs;
+    const obfsPassword = proxy['obfs-password'];
+    if (obfs === 'gecko' && !obfsPassword) {
+        throw new Error('Loon Hysteria 2 Gecko requires obfs-password');
+    }
+    if (obfsPassword && !['salamander', 'gecko'].includes(obfs)) {
+        throw new Error(
+            'Loon Hysteria 2 only supports Salamander and Gecko obfuscation',
+        );
     }
     const result = new Result(proxy);
     result.append(`${proxy.name}=Hysteria2,${proxy.server},${proxy.port}`);
@@ -1162,8 +1185,15 @@ function hysteria2(proxy) {
     appendTlsProfile(result, proxy);
     appendAlpn(result, proxy);
 
-    if (proxy['obfs-password'] && proxy.obfs == 'salamander') {
-        result.append(`,salamander-password=${proxy['obfs-password']}`);
+    if (obfsPassword) {
+        const password = String(obfsPassword);
+        if (obfs === 'gecko' && /["\p{Cc}\u2028\u2029]/u.test(password)) {
+            const encoded = Buffer.from(password, 'utf8').toString('base64');
+            result.append(`,gecko-password-base64=${encoded}`);
+        } else {
+            const formatted = formatLoonValue(password, obfs === 'gecko');
+            result.append(`,${obfs}-password=${formatted}`);
+        }
     }
 
     // tfo

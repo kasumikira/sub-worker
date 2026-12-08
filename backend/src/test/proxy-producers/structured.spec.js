@@ -1364,6 +1364,73 @@ describe('Proxy structured producers', function () {
         });
     });
 
+    describe('Loon Trojan gRPC exports', function () {
+        const input = [
+            'Trojan TLS=Trojan,tls.example.com,443,"secret",transport=grpc,grpc-service-name=secure,sni=sni.example.com',
+            'Trojan h2c=Trojan,h2c.example.com,8080,"secret",transport=grpc,grpc-service-name=plain,over-tls=false',
+        ].join('\n');
+
+        for (const target of ['Clash', 'Mihomo']) {
+            it(`filters h2c and keeps TLS in ${target} by default`, function () {
+                const proxies = ProxyUtils.parse(input);
+                const { result, errors } = captureErrors(() =>
+                    loadProducedYaml(target, proxies),
+                );
+                expect(result.proxies).to.have.length(1);
+                expectSubset(result.proxies[0], {
+                    name: 'Trojan TLS',
+                    type: 'trojan',
+                    network: 'grpc',
+                    sni: 'sni.example.com',
+                    'grpc-opts': { 'grpc-service-name': 'secure' },
+                });
+                expect(result.proxies[0]).not.to.have.property('tls');
+                expect(errors).to.have.length(1);
+                expect(errors[0]).to.include('Trojan gRPC over h2c');
+                expect(errors[0]).to.include('Trojan h2c');
+            });
+
+            it(`exports h2c with tls false when unsupported ${target} proxies are included`, function () {
+                const proxies = ProxyUtils.parse(input);
+                const { result, errors } = captureErrors(() =>
+                    loadProducedYaml(target, proxies, {
+                        'include-unsupported-proxy': true,
+                    }),
+                );
+                expect(result.proxies).to.have.length(2);
+                expectSubset(result.proxies[1], {
+                    name: 'Trojan h2c',
+                    type: 'trojan',
+                    network: 'grpc',
+                    tls: false,
+                    'grpc-opts': { 'grpc-service-name': 'plain' },
+                });
+                expect(errors).to.be.empty;
+            });
+        }
+
+        it('preserves h2c and TLS in sing-box', function () {
+            const { outbounds } = loadProducedJson(
+                'sing-box',
+                ProxyUtils.parse(input),
+            );
+            expect(outbounds).to.have.length(2);
+            const [secure, cleartext] = outbounds;
+            expectSubset(secure, {
+                tag: 'Trojan TLS',
+                type: 'trojan',
+                tls: { enabled: true, server_name: 'sni.example.com' },
+                transport: { type: 'grpc', service_name: 'secure' },
+            });
+            expectSubset(cleartext, {
+                tag: 'Trojan h2c',
+                type: 'trojan',
+                transport: { type: 'grpc', service_name: 'plain' },
+            });
+            expect(cleartext).not.to.have.property('tls');
+        });
+    });
+
     it('normalizes active stream ShadowTLS versions without enabling empty configs', function () {
         const proxies = [
             {
@@ -6409,6 +6476,80 @@ describe('Proxy structured producers', function () {
         expectSubset(external[0], {
             type: 'http',
             name: 'JSON HTTP',
+        });
+    });
+
+    for (const [description, reality] of [
+        ['Reality inheritance', {}],
+        [
+            'an explicit empty Reality public key',
+            { 'reality-opts': { 'public-key': '' } },
+        ],
+        [
+            'an explicit Reality public key',
+            {
+                'reality-opts': {
+                    'public-key': 'download-pubkey',
+                    'short-id': 'cd',
+                },
+            },
+        ],
+    ]) {
+        it(`preserves ${description} for the download in Mihomo XHTTP YAML`, function () {
+            const downloadSettings = {
+                server: 'download.example.com',
+                port: 8443,
+                tls: true,
+                path: '/download',
+                ...reality,
+            };
+            const parsed = ProxyUtils.parse(`proxies:
+  - name: XHTTP Reality
+    type: vless
+    server: upload.example.com
+    port: 443
+    uuid: ${UUID}
+    network: xhttp
+    tls: true
+    reality-opts: {public-key: upload-pubkey, short-id: ab}
+    xhttp-opts:
+      path: /xhttp
+      mode: stream-up
+      download-settings: ${JSON.stringify(downloadSettings)}
+`);
+            const { proxies } = loadProducedYaml('Mihomo', parsed);
+
+            expect(proxies).to.have.length(1);
+            expect(proxies[0]['xhttp-opts']['download-settings']).to.deep.equal(
+                downloadSettings,
+            );
+            expect(proxies[0]).to.not.have.property('_mihomo_xhttp_download');
+        });
+    }
+
+    it('disables inherited Reality in Mihomo when a VLESS XHTTP URI specifies download TLS', function () {
+        const extra = encodeURIComponent(
+            JSON.stringify({
+                downloadSettings: {
+                    address: 'download.example.com',
+                    port: 8443,
+                    security: 'tls',
+                    xhttpSettings: { path: '/download' },
+                },
+            }),
+        );
+        const parsed = ProxyUtils.parse(
+            `vless://${UUID}@upload.example.com:443?type=xhttp&mode=stream-up&security=reality&pbk=upload-pubkey&sid=ab&extra=${extra}#XHTTP%20Reality`,
+        );
+        const { proxies } = loadProducedYaml('Mihomo', parsed);
+
+        expect(proxies).to.have.length(1);
+        expect(proxies[0]['xhttp-opts']['download-settings']).to.deep.equal({
+            server: 'download.example.com',
+            port: 8443,
+            tls: true,
+            path: '/download',
+            'reality-opts': { 'public-key': '' },
         });
     });
 

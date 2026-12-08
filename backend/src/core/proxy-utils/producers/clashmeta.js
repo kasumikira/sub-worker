@@ -2,6 +2,7 @@ import { Buffer } from 'buffer';
 import {
     getWireGuardAddressWithCIDR,
     isPresent,
+    isTrojanGrpcH2c,
     normalizePluginMuxBooleanValue,
     produceProxyListOutput,
     restoreShadowTLSProxyOpts,
@@ -61,6 +62,12 @@ export default function ClashMeta_Producer() {
                 }
                 if (opts['include-unsupported-proxy']) return true;
 
+                if (isTrojanGrpcH2c(proxy)) {
+                    $.error(
+                        `mihomo does not support Trojan gRPC over h2c. Proxy ${proxy.name} has been filtered.`,
+                    );
+                    return false;
+                }
                 if (proxy.type === 'h2-connect') {
                     $.error(
                         `mihomo does not support HTTP/2 CONNECT proxy type. Proxy ${proxy.name} has been filtered.`,
@@ -270,11 +277,10 @@ export default function ClashMeta_Producer() {
                     // 配置，以及继承根配置默认值后的嵌套
                     // `download-settings`。
 
-                    // 1. mihomo 似乎不支持上行/下行有一个为 tls 一个不为 tls. 但是这跟转换无关了
-                    // 2. 下行有 tls 且上行有 reality-opts 且下行无 reality-opts →
-                    //    补 reality-opts: { public-key: '' }，阻断 reality 继承
+                    // 原生 mihomo 配置省略下行 reality-opts 时会继承上行。
                     if (
                         proxy.network === 'xhttp' &&
+                        !proxy._mihomo_xhttp_download &&
                         proxy['xhttp-opts']?.['download-settings']
                     ) {
                         const ds = proxy['xhttp-opts']['download-settings'];
@@ -402,7 +408,8 @@ export default function ClashMeta_Producer() {
                         'naive',
                         'masque',
                         'shadowquic',
-                    ].includes(proxy.type)
+                    ].includes(proxy.type) &&
+                    !isTrojanGrpcH2c(proxy)
                 ) {
                     delete proxy.tls;
                 }

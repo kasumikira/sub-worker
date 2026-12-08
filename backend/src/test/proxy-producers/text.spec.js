@@ -8,6 +8,7 @@ import Loon_Producer from '@/core/proxy-utils/producers/loon';
 import QX_Producer from '@/core/proxy-utils/producers/qx';
 import {
     expectSubset,
+    loadProducedYaml,
     produceExternal,
     produceInternal,
     UUID,
@@ -1023,6 +1024,123 @@ describe('Proxy text producers', function () {
         }
     });
 
+    it('round-trips Loon gRPC for VLESS, VMess AEAD, and Trojan', function () {
+        const publicKey = 'A'.repeat(43);
+        const input = [
+            `VLESS=VLESS,example.com,443,"${UUID}",transport=grpc,grpc-service-name="/edge,a/Bridge|BridgeMulti",grpc-mode=multi,grpc-mux-max-streams=16,host=authority.example.com,sni=sni.example.com,over-tls=true,public-key="${publicKey}",short-id=0012,alpn=h2,udp=true,encryption-mode=native,encryption-public-keys=${publicKey},flow=xtls-rprx-vision`,
+            `VMess=VMess,example.com,8080,aes-128-gcm,"${UUID}",alterId=0,transport=grpc,grpc-service-name="",grpc-mode=gun,grpc-mux-max-streams=1,over-tls=false`,
+            'Trojan=Trojan,example.com,443,"secret",transport=grpc,grpc-service-name=trojan-grpc',
+            'Trojan h2c=Trojan,example.com,8080,"secret",transport=grpc,over-tls=false',
+        ].join('\n');
+        const proxies = ProxyUtils.parse(input);
+        expect(proxies.map(({ type, network }) => [type, network])).to.deep.equal([
+            ['vless', 'grpc'],
+            ['vmess', 'grpc'],
+            ['trojan', 'grpc'],
+            ['trojan', 'grpc'],
+        ]);
+        const [vless, vmess, trojan, trojanH2c] = proxies;
+        expectSubset(vless, {
+            tls: true,
+            sni: 'sni.example.com',
+            alpn: ['h2'],
+            udp: true,
+            flow: 'xtls-rprx-vision',
+            encryption: `mlkem768x25519plus.native.0rtt.${publicKey}`,
+            'reality-opts': { 'public-key': publicKey, 'short-id': '0012' },
+            'grpc-opts': {
+                'grpc-service-name': '/edge,a/Bridge|BridgeMulti',
+                '_grpc-type': 'multi',
+                '_grpc-authority': 'authority.example.com',
+            },
+            _loon_grpc_mux_max_streams: 16,
+        });
+        expectSubset(vmess, {
+            alterId: 0,
+            tls: false,
+            udp: false,
+            'grpc-opts': { 'grpc-service-name': '', '_grpc-type': 'gun' },
+            _loon_grpc_mux_max_streams: 1,
+        });
+        expect(trojan.tls).to.be.true;
+        expect(trojanH2c.tls).to.be.false;
+
+        const output = produceExternal('Loon', proxies);
+        expect(output).to.include(
+            ',grpc-service-name="/edge,a/Bridge|BridgeMulti"',
+        );
+        expect(output).to.include(',grpc-mode=multi,grpc-mux-max-streams=16');
+        expect(output).to.include(',host=authority.example.com');
+        expect(output).to.include(',sni=sni.example.com');
+        expect(output).to.include(
+            'Trojan h2c=trojan,example.com,8080,"secret",transport=grpc,over-tls=false',
+        );
+        expect(ProxyUtils.parse(output)).to.deep.equal(proxies);
+    });
+
+    it('keeps TLS and the default SNI for Clash Trojan gRPC input', function () {
+        const [proxy] = ProxyUtils.parse(
+            'proxies:\n  - {name: Trojan, type: trojan, server: example.com, port: 443, password: secret, network: grpc, tls: false}',
+        );
+        expect(proxy).to.include({ tls: true, sni: 'example.com' });
+        expect(produceExternal('Loon', proxy)).to.include(',over-tls=true');
+    });
+
+    it('converts VLESS gRPC share links to Loon', function () {
+        const input = `vless://${UUID}@example.com:443?type=grpc&security=tls&serviceName=%2Fedge%2FBridge&authority=authority.example.com&mode=multi&sni=sni.example.com&alpn=h2#VLESS`;
+        const output = produceExternal('Loon', ProxyUtils.parse(input));
+        expect(output).to.include(
+            ',transport=grpc,grpc-service-name=/edge/Bridge,grpc-mode=multi,host=authority.example.com,over-tls=true',
+        );
+        expect(output).to.include(',sni=sni.example.com');
+        expect(output).not.to.include(',grpc-mux-max-streams=');
+    });
+
+    it('rejects invalid Loon gRPC configuration', function () {
+        const input = `VMess=VMess,example.com,443,auto,"${UUID}",transport=grpc`;
+        const proxy = {
+            name: 'VMess',
+            type: 'vmess',
+            server: 'example.com',
+            port: 443,
+            uuid: UUID,
+            network: 'grpc',
+        };
+        for (const [option, settings, error] of [
+            ['alterId=1', { aead: false }, 'VMess gRPC requires AEAD'],
+            ['alpn="h2,h3"', { alpn: ['h2', 'h3'] }, 'alpn must be h2'],
+            [
+                'grpc-mode=other',
+                { 'grpc-opts': { '_grpc-type': 'other' } },
+                'grpc-mode must be gun or multi',
+            ],
+            [
+                'public-key=key,sni=sni.example.com,over-tls=false',
+                {
+                    'reality-opts': { 'public-key': 'key' },
+                    sni: 'sni.example.com',
+                    tls: false,
+                },
+                'gRPC REALITY requires a public-key, sni and TLS',
+            ],
+            ...[0, 17, 1.5].map((maxStreams) => [
+                `grpc-mux-max-streams=${maxStreams}`,
+                { _loon_grpc_mux_max_streams: maxStreams },
+                'grpc-mux-max-streams must be 1–16',
+            ]),
+        ]) {
+            const parsed = captureErrors(() =>
+                ProxyUtils.parse(`${input},${option}`),
+            );
+            expect(parsed.result, option).to.be.empty;
+            const { result, errors } = captureErrors(() =>
+                produceInternal('Loon', { ...proxy, ...settings }),
+            );
+            expect(result, option).to.be.empty;
+            expect(errors[0]).to.include(error);
+        }
+    });
+
     it('round-trips Loon XHTTP for VLESS, VMess AEAD, and Trojan', function () {
         const input = [
             `VLESS=vless,example.com,80,"${UUID}",transport=xhttp,path="/xhttp?route=a,b",host=cdn.example.com,over-tls=false,alpn=http/1.1,xhttp-mode=packet-up,xhttp-max-post-bytes=0,xhttp-min-post-interval-ms=30-60,xhttp-padding-obfs-mode=false,xhttp-session-id-table=Base62,xhttp-session-id-length=16-32,xhttp-header="X-Trace: a, b",xhttp-header="X-Origin: https://example.org",udp=true`,
@@ -1083,7 +1201,7 @@ describe('Proxy text producers', function () {
             'Split=trojan,upload.example.com,443,"secret",transport=xhttp,alpn=h3,xhttp-mode=stream-up',
             'xhttp-xmux-max-connections=3,xhttp-xmux-http-max-requests=600-900,xhttp-xmux-http-keepalive-secs=0',
             'xhttp-download-server=download.example.com,xhttp-download-port=8443,xhttp-download-host=cdn.example.com,xhttp-download-path="/down?route=a,b"',
-            'xhttp-download-alpn=h2,xhttp-download-over-tls=true,xhttp-download-sni=peer.example.com,xhttp-download-skip-cert-verify=false,xhttp-download-tls-profile=chrome,xhttp-download-tls-cert-sha256=cert-pin,xhttp-download-tls-pubkey-sha256=key-pin',
+            'xhttp-download-alpn="h3, h2",xhttp-download-over-tls=true,xhttp-download-sni=peer.example.com,xhttp-download-skip-cert-verify=false,xhttp-download-tls-profile=chrome,xhttp-download-tls-cert-sha256=cert-pin,xhttp-download-tls-pubkey-sha256=key-pin',
             'xhttp-download-xmux-max-concurrency=8-16,xhttp-download-xmux-max-reuse-times=0,xhttp-download-xmux-http-max-reusable-secs=1800-3000,xhttp-download-xmux-http-keepalive-secs=-1',
             'xhttp-download-padding-bytes=100-300,xhttp-download-padding-obfs-mode=false,xhttp-download-session-id-placement=header,xhttp-download-session-id-key=X-Session',
             'xhttp-download-header="X-Trace: a,b",xhttp-download-header="X-Origin: https://example.org"',
@@ -1102,7 +1220,7 @@ describe('Proxy text producers', function () {
                     port: 8443,
                     host: 'cdn.example.com',
                     path: '/down?route=a,b',
-                    alpn: ['h2'],
+                    alpn: ['h3', 'h2'],
                     tls: true,
                     servername: 'peer.example.com',
                     'skip-cert-verify': false,
@@ -1127,6 +1245,8 @@ describe('Proxy text producers', function () {
             },
         });
         const output = produceExternal('Loon', proxy);
+        expect(output).to.include(',alpn="h3"');
+        expect(output).to.include(',xhttp-download-alpn="h3,h2"');
         expect(output).to.include(',xhttp-download-header="X-Trace: a,b"');
         expect(ProxyUtils.parse(output)).to.deep.equal([proxy]);
 
@@ -1181,32 +1301,69 @@ describe('Proxy text producers', function () {
         }
     });
 
-    it('validates Loon XHTTP XMUX quotas per endpoint', function () {
-        const input = `Split=vless,upload.example.com,443,"${UUID}",transport=xhttp,over-tls=true,alpn=h2,xhttp-mode=stream-up`;
-        const split = `${input},xhttp-download-server=download.example.com,xhttp-download-port=8443,xhttp-download-over-tls=true,xhttp-download-alpn=h2`;
-        for (const [line, prefix, concurrency, connections] of [
-            [input, 'xhttp-xmux', '8', '3'],
-            [split, 'xhttp-download-xmux', '0-8', '3-4'],
+    it('allows both Loon XHTTP XMUX quotas only for an endpoint using HTTP/2', function () {
+        const input = `Split=vless,upload.example.com,443,"${UUID}",transport=xhttp,xhttp-mode=stream-up`;
+        const split = `${input},xhttp-download-server=download.example.com,xhttp-download-port=8443`;
+        for (const [line, prefix] of [
+            [input, ''],
+            [split, 'xhttp-download-'],
         ]) {
-            const proxies = ProxyUtils.parse(
-                `${line},${prefix}-max-concurrency=${concurrency},${prefix}-max-connections=${connections}`,
-            );
-            expect(proxies).to.have.length(1);
-            const { result, errors } = captureErrors(() =>
-                produceInternal('Loon', proxies),
-            );
-            expect(result).to.be.empty;
-            expect(errors[0]).to.include(
-                `${prefix}-max-concurrency and ${prefix}-max-connections`,
-            );
-
-            const valid = ProxyUtils.parse(
-                `${line},${prefix}-max-concurrency=0,${prefix}-max-connections=${connections}`,
-            );
-            expect(produceExternal('Loon', valid)).to.include(
-                `,${prefix}-max-connections=${connections}`,
-            );
+            const xmux = prefix ? 'xhttp-download-xmux' : 'xhttp-xmux';
+            for (const [security, alpn, allowsBoth] of [
+                ['', 'h2', false],
+                ['over-tls=true', '', true],
+                ['over-tls=true', 'http/1.1', false],
+                ['over-tls=true', 'h2', true],
+                ['over-tls=true', 'h3', false],
+                ['over-tls=true', 'h3,http/1.1', true],
+                ['over-tls=true', 'http/1.1,h3', true],
+                ['public-key=key', 'h3', true],
+            ]) {
+                const options = [
+                    line,
+                    security && prefix + security,
+                    alpn && `${prefix}alpn="${alpn}"`,
+                    `${xmux}-max-concurrency=0-8`,
+                    `${xmux}-max-connections=3-4`,
+                ]
+                    .filter(Boolean)
+                    .join(',');
+                const proxies = ProxyUtils.parse(options);
+                expect(proxies, options).to.have.length(1);
+                if (allowsBoth) {
+                    const output = produceExternal('Loon', proxies);
+                    expect(output).to.include(`,${xmux}-max-concurrency=0-8`);
+                    expect(output).to.include(`,${xmux}-max-connections=3-4`);
+                } else {
+                    const { result, errors } = captureErrors(() =>
+                        produceInternal('Loon', proxies),
+                    );
+                    expect(result, options).to.be.empty;
+                    expect(errors[0]).to.include(
+                        `${xmux}-max-concurrency and ${xmux}-max-connections`,
+                    );
+                    const zero = ProxyUtils.parse(
+                        options.replace('=0-8', '=0'),
+                    );
+                    expect(produceExternal('Loon', zero)).to.include(
+                        `,${xmux}-max-connections=3-4`,
+                    );
+                }
+            }
         }
+    });
+
+    it('checks inherited XMUX quotas against the independent HTTP/3 download', function () {
+        const input = `Split=vless,upload.example.com,443,"${UUID}",transport=xhttp,over-tls=true,xhttp-mode=stream-up,xhttp-xmux-max-concurrency=8,xhttp-xmux-max-connections=3,xhttp-download-server=download.example.com,xhttp-download-port=443,xhttp-download-over-tls=true,xhttp-download-alpn=h3`;
+        const { result, errors } = captureErrors(() =>
+            produceInternal('Loon', ProxyUtils.parse(input)),
+        );
+        expect(result).to.be.empty;
+        expect(errors[0]).to.include('h3 (inherited from the upload)');
+        const ownQuota = ',xhttp-download-xmux-max-concurrency=0';
+        expect(
+            produceExternal('Loon', ProxyUtils.parse(input + ownQuota)),
+        ).to.include(ownQuota);
     });
 
     it('validates the range of every Loon XHTTP XMUX field on both endpoints', function () {
@@ -1301,7 +1458,35 @@ describe('Proxy text producers', function () {
         );
     });
 
-    it('enforces Loon XHTTP main ALPN by security', function () {
+    it('defaults Loon XHTTP ALPN independently for upload and download', function () {
+        const vless = `Defaults=vless,example.com,443,"${UUID}",transport=xhttp`;
+        const trojan =
+            'Defaults=trojan,example.com,443,"secret",transport=xhttp';
+        const download =
+            ',xhttp-download-server=down.example.com,xhttp-download-port=8443';
+        for (const [input, uploadAlpn, downloadAlpn] of [
+            [`${vless},xhttp-download-over-tls=true`, 'http/1.1', 'h2'],
+            [`${vless},over-tls=true`, 'h2', 'http/1.1'],
+            [`${trojan},alpn=h3,xhttp-download-over-tls=true`, 'h3', 'h2'],
+            [
+                `${vless},public-key=up-key,xhttp-download-public-key=down-key`,
+                'h2',
+                'h2',
+            ],
+            [`${trojan},alpn="",xhttp-download-alpn=""`, 'h2', 'http/1.1'],
+        ]) {
+            const [proxy] = ProxyUtils.parse(input + download);
+            expectSubset(proxy, {
+                alpn: [uploadAlpn],
+                'xhttp-opts': { 'download-settings': { alpn: [downloadAlpn] } },
+            });
+            expect(
+                ProxyUtils.parse(produceExternal('Loon', proxy)),
+            ).to.deep.equal([proxy]);
+        }
+    });
+
+    it('preserves the configured Loon XHTTP main ALPN list', function () {
         const proxy = {
             type: 'vless',
             name: 'Main',
@@ -1313,11 +1498,9 @@ describe('Proxy text producers', function () {
         const reality = { 'reality-opts': { 'public-key': 'A'.repeat(43) } };
         const trojan = { type: 'trojan', password: 'secret' };
         for (const [settings, reason] of [
-            [{ tls: false, alpn: ['h2'] }, 'XHTTP alpn must be http/1.1'],
-            [{ type: 'vmess', alpn: ['h3'] }, 'XHTTP alpn must be http/1.1'],
-            [{ ...reality, tls: true, alpn: ['h3'] }, 'XHTTP alpn must be h2'],
-            [{ ...trojan, ...reality, alpn: ['h3'] }, 'XHTTP alpn must be h2'],
-            [{ tls: true, alpn: ['h2', 'h3'] }, 'only a single ALPN'],
+            [{ tls: false, alpn: ['h3'] }, 'h3 requires TLS'],
+            [{ type: 'vmess', alpn: ['h3'] }, 'h3 requires TLS'],
+            [{ tls: true, alpn: ['h4', 'unknown'] }, 'XHTTP alpn must include'],
         ]) {
             const { result, errors } = captureErrors(() =>
                 produceInternal('Loon', { ...proxy, ...settings }),
@@ -1329,9 +1512,23 @@ describe('Proxy text producers', function () {
         expect(
             produceExternal('Loon', { ...proxy, tls: false }),
         ).not.to.include(',alpn=');
-        expect(
-            produceExternal('Loon', { ...proxy, ...trojan, alpn: ['h3'] }),
-        ).to.include(',alpn="h3"');
+        for (const [settings, alpn] of [
+            [{ tls: false, alpn: ['h2'] }, 'h2'],
+            [{ tls: false, alpn: ['h3', 'http/1.1'] }, 'h3,http/1.1'],
+            [{ tls: true, alpn: ['http/1.1', 'h2', 'h3'] }, 'http/1.1,h2,h3'],
+            [{ tls: true, alpn: 'http/1.1, h2, unknown' }, 'http/1.1,h2'],
+            [{ ...reality, tls: true, alpn: ['h3', 'h2'] }, 'h3,h2'],
+            [{ ...trojan, ...reality, alpn: ['h3'] }, 'h3'],
+            [{ ...trojan, alpn: ['h2', 'h3'] }, 'h2,h3'],
+        ]) {
+            const output = produceExternal('Loon', { ...proxy, ...settings });
+            expect(output).to.include(`,alpn="${alpn}"`);
+            expect(ProxyUtils.parse(output)[0].alpn).to.deep.equal(
+                alpn.split(','),
+            );
+        }
+        const plain = `Main=vless,example.com,80,"${UUID}",transport=xhttp,alpn=h3`;
+        expect(captureErrors(() => ProxyUtils.parse(plain)).result).to.be.empty;
     });
 
     it('rejects incomplete REALITY for Loon XHTTP downloads', function () {
@@ -1379,18 +1576,13 @@ describe('Proxy text producers', function () {
         for (const [settings, reason] of [
             [{ ...reality, tls: false }, realityConflict],
             [{ ...reality, tls: 'false' }, realityConflict],
-            [{ alpn: ['h2', 'http/1.1'] }, 'a single ALPN'],
-            [{ alpn: ['h2,http/1.1'] }, 'a single ALPN'],
-            [{ alpn: 'h2,http/1.1' }, 'a single ALPN'],
-            [{ alpn: ['h2'] }, 'xhttp-download-alpn must be http/1.1'],
-            [
-                { tls: false, alpn: ['h3'] },
-                'xhttp-download-alpn must be http/1.1',
-            ],
-            [{ ...reality, alpn: ['h3'] }, 'xhttp-download-alpn must be h2'],
             [
                 { tls: true, alpn: ['unknown'] },
-                'xhttp-download-alpn must be http/1.1 or h2 or h3',
+                'xhttp-download-alpn must include',
+            ],
+            [
+                { tls: true, alpn: ['h4', 'unknown'] },
+                'xhttp-download-alpn must include',
             ],
             [{ ...reality, 'skip-cert-verify': true }, certificateConflict],
             [{ ...reality, 'skip-cert-verify': 'true' }, certificateConflict],
@@ -1411,15 +1603,35 @@ describe('Proxy text producers', function () {
             expect(errors[0]).to.include(reason);
         }
 
-        for (const settings of [
-            { alpn: ['http/1.1'] },
-            { tls: true, alpn: ['http/1.1'] },
-            { tls: true, alpn: ['h2'] },
-            { tls: 'true', alpn: ['h3'] },
-            { ...reality, alpn: ['h2'] },
+        for (const [settings, alpn] of [
+            [{ alpn: ['http/1.1'] }, 'http/1.1'],
+            [{ tls: false, alpn: ['h3'] }, 'h3'],
+            [{ alpn: ['h2', 'http/1.1'] }, 'h2,http/1.1'],
+            [{ alpn: ['h2, http/1.1'] }, 'h2,http/1.1'],
+            [{ alpn: 'h2, http/1.1' }, 'h2,http/1.1'],
+            [{ tls: true, alpn: ['http/1.1'] }, 'http/1.1'],
+            [{ tls: true, alpn: ['http/1.1', 'h2'] }, 'http/1.1,h2'],
+            [{ tls: 'true', alpn: ['http/1.1', 'h2', 'h3'] }, 'http/1.1,h2,h3'],
+            [{ ...reality, alpn: ['h3', 'h2'] }, 'h3,h2'],
         ]) {
-            expect(produceExternal('Loon', makeProxy(settings))).to.include(
-                `,xhttp-download-alpn=${settings.alpn[0]}`,
+            const output = produceExternal('Loon', makeProxy(settings));
+            expect(output).to.include(`,xhttp-download-alpn="${alpn}"`);
+            const [parsed] = ProxyUtils.parse(output);
+            expect(
+                parsed['xhttp-opts']['download-settings'].alpn,
+            ).to.deep.equal(alpn.split(','));
+        }
+
+        for (const settings of [{}, { tls: true }, reality]) {
+            const [proxy] = ProxyUtils.parse(
+                JSON.stringify(makeProxy(settings)),
+            );
+            expect(proxy).not.to.have.property('alpn');
+            expect(
+                proxy['xhttp-opts']['download-settings'],
+            ).not.to.have.property('alpn');
+            expect(produceExternal('Loon', proxy)).not.to.match(
+                /,(?:alpn|xhttp-download-alpn)=/,
             );
         }
 
@@ -1583,9 +1795,9 @@ describe('Proxy text producers', function () {
         }
     });
 
-    it('round-trips Loon Mieru TCP nodes with quoted credentials', function () {
-        const input =
-            'Mieru=mieru,[2001:db8::1],8443," user,name "," pass,word ",udp=true,block-quic=false,ip-mode=prefer-v4,server-dns="system,2001:db8::53"';
+    it('round-trips Loon Mieru credentials and traffic patterns', function () {
+        const trafficPattern = 'CI+/AQ==';
+        const input = `Mieru=mieru,[2001:db8::1],8443," user,name "," pass,word ",udp=true,block-quic=false,traffic-pattern=${trafficPattern},ip-mode=prefer-v4,server-dns="system,2001:db8::53"`;
         const [proxy] = ProxyUtils.parse(input);
         expectSubset(proxy, {
             type: 'mieru',
@@ -1596,6 +1808,7 @@ describe('Proxy text producers', function () {
             password: ' pass,word ',
             udp: true,
             'block-quic': 'off',
+            'traffic-pattern': trafficPattern,
             'ip-version': 'prefer-v4',
             'server-dns': ['system', '2001:db8::53'],
         });
@@ -1604,9 +1817,83 @@ describe('Proxy text producers', function () {
             'Plain=mieru,example.com,8443,"user","pass"',
         );
         expect(plain.udp).to.be.false;
-        const uri = 'mierus://user:pass@example.com?port=8443&protocol=TCP#URI';
+        expect(produceExternal('Loon', plain)).to.equal(
+            'Plain=mieru,example.com,8443,"user","pass"',
+        );
+        const uri = `mierus://user:pass@example.com?port=8443&protocol=TCP&traffic-pattern=${encodeURIComponent(
+            trafficPattern,
+        )}#URI`;
         expect(produceExternal('Loon', ProxyUtils.parse(uri))).to.equal(
-            'URI=mieru,example.com,8443,"user","pass",udp=true',
+            `URI=mieru,example.com,8443,"user","pass",udp=true,traffic-pattern=${trafficPattern}`,
+        );
+    });
+
+    it('rejects invalid Loon Mieru traffic-pattern encodings', function () {
+        const [proxy] = ProxyUtils.parse(
+            'Mieru=mieru,example.com,8443,"user","pass"',
+        );
+        for (const trafficPattern of [
+            'not-base64',
+            'CI-_AQ==',
+            'CI+/AQ',
+            'CI+/AR==',
+            'CI+/ AQ==',
+            42,
+        ]) {
+            const { result, errors } = captureErrors(() =>
+                produceInternal('Loon', {
+                    ...proxy,
+                    'traffic-pattern': trafficPattern,
+                }),
+            );
+            expect(result, String(trafficPattern)).to.be.empty;
+            expect(errors[0]).to.include(
+                'traffic-pattern must be standard Base64',
+            );
+        }
+    });
+
+    it('rejects malformed Protobuf in Loon Mieru traffic patterns', function () {
+        const input = 'Mieru=mieru,example.com,8443,"user","pass"';
+        for (const [reason, bytes] of [
+            ['zero field number', [0, 0, 0]],
+            ['truncated seed', [0x08, 0x80]],
+            ['overflowing seed', [0x08, ...Array(9).fill(0xff), 0x02]],
+            ['wrong wire type for TCPFragment', [0x18, 0x01]],
+            ['truncated TCPFragment', [0x1a, 0x02, 0x08]],
+            ['invalid tag inside TCPFragment', [0x1a, 0x01, 0x00]],
+            ['invalid UTF-8 in NoncePattern', [0x22, 0x03, 0x2a, 0x01, 0xff]],
+            ['truncated unknown fixed32 field', [0x3d, 0x01]],
+            ['mismatched unknown group', [0x3b, 0x44]],
+        ]) {
+            const trafficPattern = Base64.fromUint8Array(
+                Uint8Array.from(bytes),
+            );
+            const proxies = ProxyUtils.parse(
+                `${input},traffic-pattern=${trafficPattern}`,
+            );
+            expect(proxies, reason).to.have.length(1);
+            const { result, errors } = captureErrors(() =>
+                produceInternal('Loon', proxies),
+            );
+            expect(result, reason).to.be.empty;
+            expect(errors[0], reason).to.include(
+                'Loon Mieru traffic-pattern Protobuf',
+            );
+        }
+    });
+
+    it('preserves nested Mieru traffic patterns and unknown Protobuf fields', function () {
+        const bytes = Base64.toUint8Array(
+            'CCoQARoECAEQAyIKCAMqBjBjYjFmZioECAwQGDIECAEQcA==',
+        );
+        // Field 7 is length-delimited and may carry arbitrary bytes.
+        const trafficPattern = Base64.fromUint8Array(
+            Uint8Array.of(...bytes, 0x3a, 0x01, 0xff),
+        );
+        const input = `Mieru=mieru,example.com,8443,"user","pass",traffic-pattern=${trafficPattern}`;
+        expect(produceExternal('Loon', ProxyUtils.parse(input))).to.equal(
+            input,
         );
     });
 
@@ -2207,6 +2494,71 @@ describe('Proxy text producers', function () {
 
         expect(output).to.not.include('tls-profile=');
         expect(output).to.not.include('alpn=');
+    });
+
+    it('round-trips Loon Hysteria 2 Gecko and Salamander passwords', function () {
+        const password = ' key,with=comma ';
+        for (const obfs of ['gecko', 'salamander']) {
+            const options = `${obfs}-password="${password}",udp=true`;
+            const [proxy] = ProxyUtils.parse(
+                `Hy2=hysteria2,hy2.example.com,443,"auth=secret",sni=peer.example.com,${options}`,
+            );
+            expectSubset(proxy, {
+                password: 'auth=secret',
+                obfs,
+                'obfs-password': password,
+            });
+            const output = produceExternal('Loon', proxy);
+            expect(output).to.equal(
+                `Hy2=Hysteria2,hy2.example.com,443,"auth=secret",tls-name=peer.example.com,${options}`,
+            );
+            expect(ProxyUtils.parse(output)).to.deep.equal([proxy]);
+        }
+    });
+
+    it('round-trips Loon Hysteria 2 Gecko passwords that require Base64', function () {
+        for (const [scheme, password] of [
+            ['hy2', ' 密,"码" '],
+            ['hysteria2', 'control\tchars\n\u0000'],
+        ]) {
+            const uri = `${scheme}://secret@hy2.example.com:443/?obfs=gecko&obfs-password=${encodeURIComponent(
+                password,
+            )}#Hy2`;
+            const output = produceExternal('Loon', ProxyUtils.parse(uri));
+            expect(output).to.include(
+                `,gecko-password-base64=${Base64.encode(password)}`,
+            );
+            expect(output).not.to.include(',gecko-password=');
+            expectSubset(ProxyUtils.parse(output)[0], {
+                password: 'secret',
+                obfs: 'gecko',
+                'obfs-password': password,
+            });
+        }
+    });
+
+    it('rejects invalid or conflicting Loon Hysteria 2 obfuscation passwords', function () {
+        const input = 'Hy2=hysteria2,hy2.example.com,443,"auth=secret"';
+        for (const options of [
+            'gecko-password=',
+            'gecko-password-base64=%%%',
+            'gecko-password-base64=/w==',
+            'gecko-password=mask,salamander-password=mask',
+            'salamander-password=mask,gecko-password=mask',
+            'gecko-password=mask,gecko-password-base64=bWFzaw==',
+            'gecko-password-base64=bWFzaw==,gecko-password=mask',
+        ]) {
+            const { result } = captureErrors(() =>
+                ProxyUtils.parse(`${input},${options}`),
+            );
+            expect(result, options).to.be.empty;
+        }
+
+        const [proxy] = ProxyUtils.parse(input);
+        const { result } = captureErrors(() =>
+            produceInternal('Loon', { ...proxy, obfs: 'gecko' }),
+        );
+        expect(result).to.be.empty;
     });
 
     it('produces Loon Hysteria2 lines with port hopping', function () {
@@ -3186,14 +3538,14 @@ describe('Proxy text producers', function () {
     it('round-trips Surge max-streams for HTTP/2 CONNECT and TrustTunnel', function () {
         const proxies = ProxyUtils.parse(
             [
-                'Surge H2 Round Trip = h2-connect,h2.example.com,443,headers=X-Padding:<random-string(16-32)>,max-streams=1,sni=sni.example.com',
+                "Surge H2 Round Trip = h2-connect,h2.example.com,443,headers=\"X-Padding:<random-string(16-32)>;X-Client:'Surge;Legacy'\",max-streams=1,sni=sni.example.com",
                 'Surge Trust Round Trip = trust-tunnel,trust.example.com,443,username=user,password=pass,headers=X-Client:Surge,max-streams="3",sni=sni.example.com',
             ].join('\n'),
         );
         const output = ProxyUtils.produce(proxies, 'Surge', 'external');
 
         expect(output.split('\n')).to.deep.equal([
-            `Surge H2 Round Trip=h2-connect,h2.example.com,443,headers="X-Padding:"<random-string(16-32)>"",max-streams=1,sni="sni.example.com",udp-relay=true`,
+            `Surge H2 Round Trip=h2-connect,h2.example.com,443,headers="X-Padding:"<random-string(16-32)>";X-Client:"Surge;Legacy"",max-streams=1,sni="sni.example.com"`,
             `Surge Trust Round Trip=trust-tunnel,trust.example.com,443,username="user",password="pass",headers="X-Client:"Surge"",max-streams=3,sni="sni.example.com"`,
         ]);
     });
@@ -3724,6 +4076,134 @@ describe('Proxy text producers', function () {
         });
     });
 
+    it('round-trips Surfboard HTTP/2 CONNECT options', function () {
+        const prefix = 'Surfboard H2=h2-connect,h2.example.com,443';
+        const headers = String.raw`headers="X-Padding:<random-string(16-32)>;X-Client:O'Reilly,\"agent\"\\path"`;
+        const fingerprints = ['a'.repeat(64), 'b'.repeat(64)].join(',');
+        const params = [
+            'max-streams=4',
+            `server-cert-fingerprint-sha256="${fingerprints}"`,
+            'sni="off"',
+            'skip-cert-verify=false',
+            'udp-relay=true',
+            'block-quic=on',
+            'underlying-proxy="Entry Group"',
+        ];
+        const [proxy] = ProxyUtils.parse(
+            [
+                prefix,
+                '"legacy,user"',
+                'legacy-password',
+                headers,
+                'password="pass,word"',
+                'username="proxy,user"',
+                ...params,
+            ].join(','),
+        );
+        for (const target of ['Surfboard', 'surfboard']) {
+            const output = produceExternal(target, proxy);
+            expect(output).to.equal(
+                [
+                    prefix,
+                    'username="proxy,user"',
+                    'password="pass,word"',
+                    headers,
+                    ...params,
+                ].join(','),
+            );
+            const [reparsed] = ProxyUtils.parse(output);
+            expectSubset(reparsed, {
+                type: 'h2-connect',
+                username: 'proxy,user',
+                password: 'pass,word',
+                headers: {
+                    'X-Padding': '<random-string(16-32)>',
+                    'X-Client': String.raw`O'Reilly,"agent"\path`,
+                },
+                'max-streams': 4,
+                'tls-fingerprint': fingerprints,
+                'disable-sni': true,
+                'skip-cert-verify': false,
+                udp: true,
+                'block-quic': 'on',
+                'underlying-proxy': 'Entry Group',
+            });
+        }
+    });
+
+    it('keeps omitted and disabled UDP off for Surfboard HTTP/2 CONNECT', function () {
+        const plain = 'Plain=h2-connect,h2.example.com,443';
+        const disabled = 'No UDP=h2-connect,h2.example.com,443,udp-relay="false"';
+        const proxies = ProxyUtils.parse(`${plain}\n${disabled}`);
+        expect(produceInternal('Surfboard', proxies)).to.deep.equal([
+            `${plain},sni="h2.example.com"`,
+            'No UDP=h2-connect,h2.example.com,443,sni="h2.example.com",udp-relay=false',
+        ]);
+    });
+
+    it('validates Surfboard HTTP/2 CONNECT header names as HTTP tokens', function () {
+        const proxy = {
+            type: 'h2-connect',
+            name: 'Surfboard H2 Headers',
+            server: 'h2.example.com',
+            port: 443,
+        };
+        const validName = "X!#$%&'*+-.^_`|~09";
+        const output = produceExternal('Surfboard', {
+            ...proxy,
+            headers: { [validName]: 'value' },
+        });
+        expect(output).to.include(`,headers="${validName}:value"`);
+        const [reparsed] = ProxyUtils.parse(output);
+        expect(reparsed.headers).to.deep.equal({ [validName]: 'value' });
+
+        const invalidNames = ['X@Client', 'X/Client', 'X Client', 'Xé', ''];
+        const { result, errors } = captureErrors(() =>
+            produceInternal(
+                'Surfboard',
+                invalidNames.map((name) => ({
+                    ...proxy,
+                    headers: { [name]: 'value' },
+                })),
+            ),
+        );
+        expect(result).to.deep.equal([]);
+        expect(errors).to.have.length(invalidNames.length);
+    });
+
+    it('rejects forbidden controls in Surfboard HTTP/2 CONNECT header values', function () {
+        const proxy = {
+            type: 'h2-connect',
+            name: 'Surfboard H2 Header Values',
+            server: 'h2.example.com',
+            port: 443,
+        };
+        const headers = { 'X-Test': 'a\tb' };
+        const output = produceExternal('Surfboard', { ...proxy, headers });
+        const [reparsed] = ProxyUtils.parse(output);
+        expect(reparsed.headers).to.deep.equal(headers);
+
+        const invalidValues = [
+            'a\0b',
+            'a\x1fb',
+            'a\x7fb',
+            'a\rb',
+            'a\nb',
+            'a;b',
+        ];
+        const { result, errors } = captureErrors(() =>
+            produceInternal(
+                'Surfboard',
+                invalidValues.map((value) => ({
+                    ...proxy,
+                    headers: { 'X-Test': value },
+                })),
+            ),
+        );
+        expect(result).to.deep.equal([]);
+        expect(errors).to.have.length(invalidValues.length);
+    });
+
     it('produces Surfboard Hysteria2 lines', function () {
         const output = produceExternal('Surfboard', {
             type: 'hysteria2',
@@ -3803,20 +4283,53 @@ describe('Proxy text producers', function () {
         );
     });
 
-    it('produces Surfboard Hysteria2 salamander obfs lines', function () {
-        const output = produceExternal('Surfboard', {
-            type: 'hysteria2',
-            name: 'Surfboard Hysteria2 Salamander',
-            server: 'hy2.example.com',
-            port: 443,
-            password: 'secret',
-            obfs: 'salamander',
-            'obfs-password': 'mask',
-        });
+    it('round-trips Surfboard and Surge Hysteria2 obfs passwords', function () {
+        const obfsPassword = String.raw`part1,part2"part3\part4`;
+        for (const obfs of ['salamander', 'gecko']) {
+            const proxy = {
+                type: 'hysteria2',
+                name: 'Hysteria2 Obfs',
+                server: 'hy2.example.com',
+                port: 443,
+                password: 'secret',
+                obfs,
+                'obfs-password': obfsPassword,
+                sni: 'peer.example.com',
+            };
+            for (const target of ['Surfboard', 'Surge']) {
+                const output = produceExternal(target, proxy);
+                expect(output).to.equal(
+                    String.raw`Hysteria2 Obfs=hysteria2,hy2.example.com,443,password="secret",${obfs}-password="part1,part2\"part3\\part4",sni="peer.example.com"`,
+                );
+                const [reparsed] = ProxyUtils.parse(output);
+                expectSubset(reparsed, {
+                    obfs,
+                    'obfs-password': obfsPassword,
+                    sni: 'peer.example.com',
+                });
+            }
+        }
+    });
 
-        expect(output).to.equal(
-            'Surfboard Hysteria2 Salamander=hysteria2,hy2.example.com,443,password="secret",salamander-password="mask"',
-        );
+    it('prefers Gecko in Surfboard Hysteria2 regardless of password order', function () {
+        const prefix =
+            'Hysteria2=hysteria2,hy2.example.com,443,password=secret';
+        const salamander = 'salamander-password=salamander-mask';
+        const gecko = 'gecko-password="gecko,mask"';
+        for (const fields of [
+            [gecko, salamander],
+            [salamander, gecko],
+        ]) {
+            const [proxy] = ProxyUtils.parse([prefix, ...fields].join(','));
+            expectSubset(proxy, {
+                obfs: 'gecko',
+                'obfs-password': 'gecko,mask',
+            });
+            const output = produceExternal('Surfboard', proxy);
+            expect(output)
+                .to.include(`,${gecko}`)
+                .and.not.include(',salamander-password=');
+        }
     });
 
     it('omits Surfboard Hysteria2 lines when unsupported obfs is present', function () {
@@ -3824,11 +4337,11 @@ describe('Proxy text producers', function () {
             [
                 {
                     type: 'hysteria2',
-                    name: 'Surfboard Hysteria2 Gecko',
+                    name: 'Surfboard Hysteria2 Unknown Obfs',
                     server: 'hy2.example.com',
                     port: 443,
                     password: 'secret',
-                    obfs: 'gecko',
+                    obfs: 'unknown',
                     'obfs-password': 'mask',
                 },
             ],
@@ -3837,6 +4350,52 @@ describe('Proxy text producers', function () {
         );
 
         expect(output).to.equal('');
+    });
+
+    it('outputs the documented Surfboard VMess encrypt methods', function () {
+        for (const [cipher, parameter] of [
+            ['aes-128-gcm', ',encrypt-method=aes-128-gcm'],
+            ['chacha20-poly1305', ',encrypt-method=chacha20-ietf-poly1305'],
+            ['auto', ''],
+            [undefined, ''],
+        ]) {
+            const output = produceExternal('Surfboard', {
+                type: 'vmess',
+                name: 'Surfboard VMess',
+                server: 'vmess.example.com',
+                port: 443,
+                uuid: UUID,
+                alterId: 0,
+                cipher,
+            });
+            expect(output).to.equal(
+                `Surfboard VMess=vmess,vmess.example.com,443,username=${UUID}${parameter},vmess-aead=true`,
+            );
+        }
+    });
+
+    it('filters Surfboard VMess nodes with unsupported ciphers', function () {
+        const proxies = ProxyUtils.parse(
+            ['none', 'zero']
+                .map((cipher) =>
+                    JSON.stringify({
+                        type: 'vmess',
+                        name: `VMess ${cipher}`,
+                        server: 'vmess.example.com',
+                        port: 443,
+                        uuid: UUID,
+                        cipher,
+                    }),
+                )
+                .join('\n'),
+        );
+        const { result, errors } = captureErrors(() =>
+            produceInternal('Surfboard', proxies),
+        );
+        expect(result).to.deep.equal([]);
+        expect(errors).to.have.length(2);
+        expect(errors[0]).to.include('VMess cipher none');
+        expect(errors[1]).to.include('VMess cipher zero');
     });
 
     it('produces Surfboard TLS server certificate fingerprints', function () {
@@ -4201,6 +4760,22 @@ describe('Proxy text producers', function () {
         expect(output).to.equal(
             `RAW=vless,192.0.2.1,443,username=${UUID},flow=xtls-rprx-vision,reality-public-key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,reality-short-id=0012,sni="sni.example.com"`,
         );
+    });
+
+    it('round-trips REALITY ML-DSA-65 keys between VLESS links and Surge', function () {
+        const link = `vless://${UUID}@192.0.2.1:443?security=reality&pbk=${'A'.repeat(43)}`;
+        for (const key of ['a+/8/38=', 'a-_8_38']) {
+            const pqv = `&pqv=${encodeURIComponent(key)}`;
+            const [proxy] = ProxyUtils.parse(`${link}${pqv}#RAW`);
+
+            for (const target of ['Surge', 'SurgeMac']) {
+                const output = produceExternal(target, proxy);
+                expect(output).to.include(`,reality-mldsa65-verify=${key}`);
+                const [reparsed] = ProxyUtils.parse(output);
+                expect(reparsed._pqv).to.equal(key);
+                expect(produceExternal('URI', reparsed)).to.include(pqv);
+            }
+        }
     });
 
     it('round-trips Surge VLESS XHTTP modes', function () {
@@ -5957,6 +6532,57 @@ describe('Proxy text producers', function () {
                 extra,
             )}#URI%20XHTTP`,
         );
+    });
+
+    it('round-trips Mihomo XHTTP receive windows through URI and V2Ray', function () {
+        const field = 'max-receive-buffer-per-stream';
+        const yaml = `
+proxies:
+  - name: XHTTP Receive Window
+    type: vless
+    server: xhttp.example.com
+    port: 443
+    uuid: ${UUID}
+    tls: true
+    network: xhttp
+    xhttp-opts:
+      mode: stream-up
+      ${field}: 8388608
+      download-settings:
+        server: download.example.com
+`;
+        for (const downloadWindow of [0, 2147483647, undefined]) {
+            const input =
+                downloadWindow == null
+                    ? yaml
+                    : `${yaml}        ${field}: ${downloadWindow}\n`;
+            const [proxy] = ProxyUtils.parse(input);
+
+            for (const platform of ['URI', 'V2Ray']) {
+                const output = produceExternal(platform, proxy);
+                const link =
+                    platform === 'V2Ray' ? Base64.decode(output) : output;
+                const extra = JSON.parse(
+                    new URL(link).searchParams.get('extra'),
+                );
+                expect(extra.maxReceiveBufferPerStream).to.equal(8388608);
+                expect(
+                    extra.downloadSettings.xhttpSettings
+                        .maxReceiveBufferPerStream,
+                ).to.equal(downloadWindow);
+
+                const [reparsed] = ProxyUtils.parse(output);
+                expect(reparsed).to.not.have.property('_extra_unsupported');
+                const {
+                    proxies: [mihomo],
+                } = loadProducedYaml('Mihomo', reparsed);
+                const options = mihomo['xhttp-opts'];
+                expect(options[field]).to.equal(8388608);
+                expect(options['download-settings'][field]).to.equal(
+                    downloadWindow,
+                );
+            }
+        }
     });
 
     it('produces URI VLESS xhttp links with explicit empty session table strings', function () {
