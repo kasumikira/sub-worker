@@ -1,5 +1,16 @@
-import { Result, isPresent } from './utils';
+import _ from 'lodash';
+import {
+    Result,
+    isPresent,
+    quoteProxyValue,
+    supportsVlessTransportSecurity,
+} from './utils';
 import { isNotBlank } from '@/utils';
+import { SURGE_XHTTP_FIELDS } from '../surge-xhttp';
+import {
+    VMESS_SECURITY_AUTO,
+    formatSurgeVmessEncryptMethod,
+} from '../vmess-security';
 // import $ from '@/core/app';
 
 const targetPlatform = 'Surfboard';
@@ -13,11 +24,16 @@ function appendTlsProxyParams(result, proxy, enabled = true) {
         return;
     }
 
+    const fingerprint = String(proxy['tls-fingerprint']);
     result.appendIfPresent(
-        `,server-cert-fingerprint-sha256=${proxy['tls-fingerprint']}`,
+        `,server-cert-fingerprint-sha256=${
+            fingerprint.includes(',')
+                ? quoteProxyValue(fingerprint)
+                : fingerprint
+        }`,
         'tls-fingerprint',
     );
-    result.appendIfPresent(`,sni="${proxy.sni}"`, 'sni');
+    result.appendIfPresent(`,sni=${quoteProxyValue(proxy.sni)}`, 'sni');
     result.appendIfPresent(
         `,skip-cert-verify=${proxy['skip-cert-verify']}`,
         'skip-cert-verify',
@@ -27,14 +43,14 @@ function appendTlsProxyParams(result, proxy, enabled = true) {
 export default function Surfboard_Producer() {
     const produce = (proxy) => {
         if (
-            ['ws'].includes(proxy.network) &&
+            proxy.type !== 'vless' &&
+            proxy.network === 'ws' &&
             proxy['ws-opts']?.['v2ray-http-upgrade']
         ) {
             throw new Error(
                 `Platform ${targetPlatform} does not support network ${proxy.network} with http upgrade`,
             );
         }
-        proxy.name = proxy.name.replace(/=|,/g, '');
         switch (proxy.type) {
             case 'ss':
                 return shadowsocks(proxy);
@@ -42,8 +58,12 @@ export default function Surfboard_Producer() {
                 return trojan(proxy);
             case 'vmess':
                 return vmess(proxy);
+            case 'vless':
+                return vless(proxy);
             case 'http':
                 return http(proxy);
+            case 'h2-connect':
+                return h2Connect(proxy);
             case 'snell':
                 return snell(proxy);
             case 'tuic':
@@ -105,10 +125,12 @@ function tuic(proxy) {
 }
 function hysteria2(proxy) {
     if (
-        (proxy.obfs && proxy.obfs !== 'salamander') ||
-        (proxy['obfs-password'] && proxy.obfs !== 'salamander')
+        (proxy.obfs || proxy['obfs-password']) &&
+        !['salamander', 'gecko'].includes(proxy.obfs)
     ) {
-        throw new Error(`Surfboard Hysteria2 only supports salamander obfs`);
+        throw new Error(
+            'Surfboard Hysteria2 supports Salamander and Gecko obfs',
+        );
     }
 
     const result = new Result(proxy);
@@ -127,7 +149,11 @@ function hysteria2(proxy) {
     }
 
     if (proxy['obfs-password']) {
-        result.append(`,salamander-password="${proxy['obfs-password']}"`);
+        result.append(
+            `,${proxy.obfs}-password=${quoteProxyValue(
+                proxy['obfs-password'],
+            )}`,
+        );
     }
 
     // tls verification
@@ -292,9 +318,18 @@ function trojan(proxy) {
 }
 
 function vmess(proxy) {
+    const cipher = String(proxy.cipher ?? '')
+        .trim()
+        .toLowerCase();
+    const encryptMethod = formatSurgeVmessEncryptMethod(cipher);
+    if (cipher && cipher !== VMESS_SECURITY_AUTO && !encryptMethod) {
+        throw new Error(`Surfboard does not support VMess cipher ${cipher}`);
+    }
+
     const result = new Result(proxy);
     result.append(`${proxy.name}=${proxy.type},${proxy.server},${proxy.port}`);
     result.appendIfPresent(`,username=${proxy.uuid}`, 'uuid');
+    if (encryptMethod) result.append(`,encrypt-method=${encryptMethod}`);
 
     // transport
     handleTransport(result, proxy);
@@ -320,6 +355,109 @@ function vmess(proxy) {
     return result.toString();
 }
 
+function vless(proxy) {
+    if (!hasNonBlankValue(proxy.uuid)) {
+        throw new Error('VLESS username is missing');
+    }
+    if (
+        proxy.flow &&
+        !['xtls-rprx-vision', 'xtls-rprx-vision-udp443'].includes(proxy.flow)
+    ) {
+        throw new Error('Unsupported VLESS flow');
+    }
+    if (!supportsVlessTransportSecurity(proxy)) {
+        throw new Error('Unsupported VLESS transport, TLS or flow combination');
+    }
+
+    const result = new Result(proxy);
+    result.append(`${proxy.name}=vless,${proxy.server},${proxy.port}`);
+    const append = (key, value) => {
+        if (value == null) return;
+        const text = String(value);
+        const param =
+            !text || /[,;"'\s\\]/.test(text) ? quoteProxyValue(text) : text;
+        result.append(`,${key}=${param}`);
+    };
+    append('username', proxy.uuid);
+
+    const network = proxy.network ?? 'tcp';
+    if (network === 'ws') {
+        const ws = proxy['ws-opts'];
+        append('ws', true);
+        if (ws?.['v2ray-http-upgrade']) append('ws-http-upgrade', true);
+        append('ws-path', ws?.path);
+        append(
+            'ws-headers',
+            formatVlessHeaders(Object.entries(ws?.headers ?? {})),
+        );
+    } else if (network === 'grpc') {
+        const grpc = proxy['grpc-opts'];
+        append('grpc', true);
+        append('grpc-service-name', grpc?.['grpc-service-name']);
+        append('grpc-mode', grpc?.['_grpc-type']);
+        append('grpc-authority', grpc?.['_grpc-authority']);
+    } else if (network === 'xhttp') {
+        const xhttp = proxy['xhttp-opts'];
+        if (xhttp?.['download-settings']) {
+            throw new Error('VLESS XHTTP download-settings are unsupported');
+        }
+
+        append('xhttp', true);
+        const headers = Object.entries(xhttp?.headers ?? {});
+        const host =
+            xhttp?.host ?? headers.find(([key]) => /^host$/i.test(key))?.[1];
+        for (const [key, field] of Object.entries(SURGE_XHTTP_FIELDS)) {
+            append(`xhttp-${key}`, key === 'host' ? host : _.get(xhttp, field));
+        }
+        append(
+            'xhttp-headers',
+            formatVlessHeaders(headers.filter(([key]) => !/^host$/i.test(key))),
+        );
+    } else if (!['tcp', 'raw', 'none'].includes(network)) {
+        throw new Error(`VLESS network ${network} is unsupported`);
+    }
+
+    if (proxy.flow) append('flow', proxy.flow);
+    if (proxy.encryption) append('encryption', proxy.encryption);
+    const reality = proxy['reality-opts'];
+    if (reality) {
+        append('reality-public-key', reality['public-key']);
+        append('reality-short-id', reality['short-id']);
+    } else {
+        append('tls', proxy.tls);
+        if (proxy.tls) {
+            append('server-cert-fingerprint-sha256', proxy['tls-fingerprint']);
+            append('server-cert-verify-name', proxy['name-cert-verify']);
+            append('skip-cert-verify', proxy['skip-cert-verify']);
+        }
+    }
+    if (proxy.tls || reality) {
+        append('sni', proxy.sni);
+        if (hasNonBlankValue(proxy.alpn)) append('alpn', proxy.alpn);
+    }
+    append('udp-relay', proxy.udp);
+    append('block-quic', proxy['block-quic']);
+    append('underlying-proxy', proxy['underlying-proxy']);
+
+    const line = result.toString();
+    if (/[\r\n]/.test(line))
+        throw new Error('VLESS proxy contains a line break');
+    return line;
+}
+
+function formatVlessHeaders(headers) {
+    const entries = [];
+    for (const [key, value] of headers) {
+        if (value == null) continue;
+        const text = String(value);
+        if (key.includes('|') || text.includes('|')) {
+            throw new Error('VLESS header names and values cannot contain "|"');
+        }
+        entries.push(`${key}:${text}`);
+    }
+    return entries.join('|') || undefined;
+}
+
 function http(proxy) {
     const result = new Result(proxy);
     const type = proxy.tls ? 'https' : 'http';
@@ -336,6 +474,70 @@ function http(proxy) {
     result.appendIfPresent(`,block-quic=${proxy['block-quic']}`, 'block-quic');
 
     return result.toString();
+}
+
+function h2Connect(proxy) {
+    if (proxy.plugin) {
+        throw new Error('Surfboard HTTP/2 CONNECT does not support plugins');
+    }
+    if ((proxy.username == null) !== (proxy.password == null)) {
+        throw new Error(
+            'HTTP/2 CONNECT authentication requires both username and password',
+        );
+    }
+
+    const result = new Result(proxy);
+    result.append(`${proxy.name}=h2-connect,${proxy.server},${proxy.port}`);
+    result.appendIfPresent(
+        `,username=${quoteProxyValue(proxy.username)}`,
+        'username',
+    );
+    result.appendIfPresent(
+        `,password=${quoteProxyValue(proxy.password)}`,
+        'password',
+    );
+
+    const headers = Object.entries(proxy.headers ?? {})
+        .filter(([, value]) => value != null)
+        .map(([key, value]) => {
+            if (
+                !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(key) ||
+                // HTAB is allowed within HTTP field values.
+                // eslint-disable-next-line no-control-regex
+                /[;\x00-\x08\x0a-\x1f\x7f]/.test(String(value))
+            ) {
+                throw new Error('Invalid HTTP/2 CONNECT header name or value');
+            }
+            return `${key}:${value}`;
+        });
+    if (headers.length) {
+        result.append(`,headers=${quoteProxyValue(headers.join(';'))}`);
+    }
+
+    if (isPresent(proxy, 'max-streams')) {
+        const maxStreams = Number(String(proxy['max-streams']));
+        if (!Number.isSafeInteger(maxStreams) || maxStreams < 1) {
+            throw new Error(
+                'HTTP/2 CONNECT max-streams must be a positive integer',
+            );
+        }
+        result.append(`,max-streams=${maxStreams}`);
+    }
+    appendTlsProxyParams(result, proxy);
+    result.appendIfPresent(`,udp-relay=${proxy.udp}`, 'udp');
+    if (['auto', 'on', 'off'].includes(proxy['block-quic'])) {
+        result.append(`,block-quic=${proxy['block-quic']}`);
+    }
+    result.appendIfPresent(
+        `,underlying-proxy=${quoteProxyValue(proxy['underlying-proxy'])}`,
+        'underlying-proxy',
+    );
+
+    const line = result.toString();
+    if (/[\r\n]/.test(line)) {
+        throw new Error('HTTP/2 CONNECT proxy contains a line break');
+    }
+    return line;
 }
 
 function socks5(proxy) {

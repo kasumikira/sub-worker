@@ -1,40 +1,101 @@
 import { safeLoad } from '@/utils/yaml';
 import { Base64 } from 'js-base64';
+import { isAlias, isScalar, isSeq, parseDocument, visit } from 'yaml';
 import $ from '@/core/app';
 
+const CLASH_YAML_PARSE_OPTIONS = { merge: true, logLevel: 'error' };
+
+function mayContainShortIds(raw) {
+    return typeof raw === 'string' && raw.includes('short-id');
+}
+
 export function normalizeClashYaml(raw) {
-    if (
-        typeof raw !== 'string' ||
-        !raw.includes('proxies:') ||
-        !raw.includes('short-id:')
-    ) {
-        return raw;
-    }
+    if (!mayContainShortIds(raw)) return raw;
 
     try {
-        const content = safeLoad(raw);
-        if (!Array.isArray(content.proxies) || content.proxies.length === 0)
-            return raw;
+        const document = parseDocument(raw, CLASH_YAML_PARSE_OPTIONS);
+        return normalizeClashYamlDocument(raw, document);
     } catch (e) {
         return raw;
     }
-    // 防止 VLESS 节点 reality-opts 里的 short-id 被 YAML 标量推断成数字
-    // 例如 08 / 0088 在部分内核重新解析时会触发 invalid REALITY short ID
-    return raw.replace(/short-id:([ \t]*[^#\n,}]*)/g, (matched, value) => {
-        const afterTrim = value.trim();
+}
 
-        if (!afterTrim || afterTrim === '') {
-            return 'short-id: ""';
-        }
-
-        if (/^(['"]).*\1$/.test(afterTrim)) {
-            return `short-id: ${afterTrim}`;
-        } else if (['null'].includes(afterTrim)) {
-            return `short-id: ${afterTrim}`;
-        } else {
-            return `short-id: "${afterTrim}"`;
-        }
+function normalizeClashYamlDocument(raw, document, content) {
+    const anchors = new Map();
+    const aliases = new Map();
+    visit(document, {
+        Node(_, node) {
+            if (isAlias(node)) {
+                aliases.set(node.range[0], anchors.get(node.source));
+            } else if (node.anchor) {
+                anchors.set(node.anchor, node);
+            }
+        },
     });
+    const resolveAlias = (node) =>
+        isAlias(node) ? aliases.get(node.range[0]) : node;
+    const needsQuotes = (node) =>
+        isScalar(node) &&
+        typeof node.value !== 'string' &&
+        node.value !== null &&
+        !node.tag &&
+        node.source;
+    const realityConfigs = new Set();
+    visit(document, {
+        Pair(_, { key, value }) {
+            const name = resolveAlias(key)?.value;
+            if (['reality-opts', 'reality-config'].includes(name)) {
+                realityConfigs.add(value);
+            }
+        },
+    });
+    const shortIds = new Set();
+    // alias 和 merge 引用的节点也属于 REALITY 上下文。
+    for (const config of realityConfigs) {
+        visit(config, {
+            Alias(_, alias) {
+                realityConfigs.add(resolveAlias(alias));
+            },
+            Pair(_, { key, value }) {
+                if (resolveAlias(key)?.value === 'short-id') {
+                    shortIds.add(value);
+                }
+            },
+        });
+    }
+
+    const replacements = new Map();
+    // shortcut: 直接修改 anchor；跨字段共享时若需保留原类型，再隔离引用。
+    for (const value of shortIds) {
+        const node = resolveAlias(value);
+        if (isSeq(node)) {
+            for (const item of node.items) shortIds.add(item);
+        } else if (needsQuotes(node)) {
+            replacements.set(node, JSON.stringify(node.source));
+        }
+    }
+    if (replacements.size === 0) return raw;
+
+    // 需要改写时才校验全文，保留旧式 !<str> 的恢复行为。
+    if (content === undefined) {
+        content = document.errors.length > 0 ? safeLoad(raw) : document.toJS();
+    }
+    if (
+        ![content?.proxies, content?.listeners].some(
+            (items) => Array.isArray(items) && items.length > 0,
+        )
+    )
+        return raw;
+
+    const chunks = [];
+    let offset = 0;
+    for (const [node, content] of [...replacements].sort(
+        ([left], [right]) => left.range[0] - right.range[0],
+    )) {
+        chunks.push(raw.slice(offset, node.range[0]), content);
+        offset = node.range[1];
+    }
+    return chunks.join('') + raw.slice(offset);
 }
 
 function HTML() {
@@ -108,20 +169,44 @@ function fallbackBase64Encoded() {
 
 function Clash() {
     const name = 'Clash Pre-processor';
-    const test = function (raw) {
-        if (!/proxies/.test(raw)) return false;
-        const content = safeLoad(raw);
-        return (
-            Array.isArray(content.proxies) ||
-            Array.isArray(content['proxy-groups'])
-        );
+    const prepare = function (raw, detect) {
+        if (detect && !/proxies/.test(raw)) return false;
+
+        let document;
+        let content;
+        if (mayContainShortIds(raw)) {
+            try {
+                document = parseDocument(raw, CLASH_YAML_PARSE_OPTIONS);
+                if (document.errors.length === 0) content = document.toJS();
+            } catch (e) {
+                document = undefined;
+            }
+        }
+        if (content === undefined) content = safeLoad(raw);
+
+        if (
+            detect &&
+            !Array.isArray(content.proxies) &&
+            !Array.isArray(content['proxy-groups'])
+        )
+            return false;
+
+        if (document) {
+            const normalized = normalizeClashYamlDocument(
+                raw,
+                document,
+                content,
+            );
+            if (normalized !== raw) return { normalized };
+        }
+        return { content };
     };
-    const parse = function (raw, includeProxies) {
-        // Clash YAML format
-
-        const afterReplace = normalizeClashYaml(raw);
-
-        const { proxies } = safeLoad(afterReplace);
+    const test = (raw) => prepare(raw, true);
+    const parse = function (raw, includeProxies, match = prepare(raw)) {
+        const { proxies } =
+            match.normalized === undefined
+                ? match.content
+                : safeLoad(match.normalized);
         return (
             (includeProxies ? 'proxies:\n' : '') +
             (Array.isArray(proxies) ? proxies : [])

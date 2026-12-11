@@ -327,21 +327,19 @@ describe('Proxy structured producers', function () {
         }
     });
 
-    it('keeps Mihomo Snell versions 1 through 5 and Stash versions 1 through 6', function () {
+    it('keeps Snell versions 1 through 6 for Mihomo and Stash', function () {
         const proxies = [1, 2, 3, 4, 5, 6, 7].map((version) => ({
             type: 'snell',
             name: `Snell ${version}`,
             server: 'snell.example.com',
             port: 44046,
-            psk: 'secret',
+            psk: 'snell-test-psk',
             version,
             udp: true,
         }));
 
-        for (const [platform, expectedVersions] of [
-            ['Mihomo', [1, 2, 3, 4, 5]],
-            ['Stash', [1, 2, 3, 4, 5, 6]],
-        ]) {
+        const expectedVersions = [1, 2, 3, 4, 5, 6];
+        for (const platform of ['Mihomo', 'Stash']) {
             const internal = produceInternal(
                 platform,
                 proxies.map((proxy) => ({ ...proxy })),
@@ -374,6 +372,127 @@ describe('Proxy structured producers', function () {
                 ).to.equal(true);
             }
         }
+    });
+
+    it('round-trips Mihomo Snell v6 modes and obfs options', function () {
+        const configs = [
+            {},
+            {
+                mode: 'default',
+                'obfs-opts': {
+                    mode: 'shadow-tls',
+                    host: 'mask.example.com',
+                    password: 'shadow-pass',
+                    version: 3,
+                    alpn: [],
+                    'name-cert-verify': 'cert.example.com',
+                    'skip-cert-verify': false,
+                },
+            },
+            {
+                mode: 'unshaped',
+                'obfs-opts': {
+                    mode: 'restls',
+                    host: 'mask.example.com',
+                    password: 'restls-pass',
+                    'version-hint': 'tls13',
+                },
+            },
+            {
+                mode: 'unsafe-raw',
+                'obfs-opts': {
+                    mode: 'jls',
+                    host: 'mask.example.com',
+                    username: 'test-user',
+                    password: 'jls-pass',
+                },
+            },
+        ].map((config, index) => ({
+            type: 'snell',
+            name: `Snell v6 ${index}`,
+            server: 'snell.example.com',
+            port: 44046,
+            version: 6,
+            psk: '测试密码',
+            udp: index % 2 === 0,
+            reuse: index % 2 !== 0,
+            ...config,
+        }));
+        const proxies = ProxyUtils.parse(
+            ProxyUtils.yaml.safeDump({ proxies: configs }),
+        );
+
+        expect(loadProducedYaml('Mihomo', proxies).proxies).to.deep.equal(
+            configs,
+        );
+    });
+
+    it('filters invalid Mihomo Snell v6 settings and removes mode from older versions', function () {
+        const proxies = [
+            { mode: 'unknown' },
+            { 'obfs-opts': { mode: 'http' } },
+            { 'obfs-opts': { mode: 'tls' } },
+            { psk: 'x'.repeat(11) },
+            { psk: 'x'.repeat(256) },
+            { psk: 'x'.repeat(255) },
+            { version: 5 },
+        ].map((config, index) => ({
+            type: 'snell',
+            name: `Snell ${index}`,
+            server: 'snell.example.com',
+            port: 44046,
+            version: '6',
+            mode: 'unshaped',
+            psk: 'snell-test-psk',
+            ...config,
+        }));
+        const { result } = captureErrors(() =>
+            produceInternal('Mihomo', proxies),
+        );
+
+        expect(
+            result.map(({ name, version, mode }) => [name, version, mode]),
+        ).to.deep.equal([
+            ['Snell 5', 6, 'unshaped'],
+            ['Snell 6', 5, undefined],
+        ]);
+    });
+
+    it('validates legacy Mihomo Snell options and handles the default version', function () {
+        const proxies = [
+            { name: 'default', 'obfs-opts': { mode: 'http' } },
+            { name: 'zero', version: 0, 'obfs-opts': { mode: 'tls' } },
+            { name: 'v5', version: ' 5 ', 'obfs-opts': { mode: 'http' } },
+            {
+                name: 'invalid obfs',
+                version: 5,
+                'obfs-opts': { mode: 'unknown' },
+            },
+            { name: 'invalid obfs options', version: 4, 'obfs-opts': 'http' },
+            { name: 'missing PSK', version: 3, psk: undefined },
+        ].map((config) => ({
+            type: 'snell',
+            server: 'snell.example.com',
+            port: 44046,
+            psk: 'short',
+            udp: true,
+            ...config,
+        }));
+
+        const { result } = captureErrors(() =>
+            loadProducedYaml('Mihomo', proxies),
+        );
+        expect(
+            result.proxies.map(({ name, version, udp }) => [
+                name,
+                version,
+                udp,
+            ]),
+        ).to.deep.equal([
+            ['default', undefined, undefined],
+            ['zero', 0, undefined],
+            ['v5', 5, true],
+        ]);
     });
 
     it('keeps supported Snell in sing-box by default', function () {
@@ -1242,6 +1361,73 @@ describe('Proxy structured producers', function () {
                 type: 'grpc',
                 service_name: 'trojan-service',
             },
+        });
+    });
+
+    describe('Loon Trojan gRPC exports', function () {
+        const input = [
+            'Trojan TLS=Trojan,tls.example.com,443,"secret",transport=grpc,grpc-service-name=secure,sni=sni.example.com',
+            'Trojan h2c=Trojan,h2c.example.com,8080,"secret",transport=grpc,grpc-service-name=plain,over-tls=false',
+        ].join('\n');
+
+        for (const target of ['Clash', 'Mihomo']) {
+            it(`filters h2c and keeps TLS in ${target} by default`, function () {
+                const proxies = ProxyUtils.parse(input);
+                const { result, errors } = captureErrors(() =>
+                    loadProducedYaml(target, proxies),
+                );
+                expect(result.proxies).to.have.length(1);
+                expectSubset(result.proxies[0], {
+                    name: 'Trojan TLS',
+                    type: 'trojan',
+                    network: 'grpc',
+                    sni: 'sni.example.com',
+                    'grpc-opts': { 'grpc-service-name': 'secure' },
+                });
+                expect(result.proxies[0]).not.to.have.property('tls');
+                expect(errors).to.have.length(1);
+                expect(errors[0]).to.include('Trojan gRPC over h2c');
+                expect(errors[0]).to.include('Trojan h2c');
+            });
+
+            it(`exports h2c with tls false when unsupported ${target} proxies are included`, function () {
+                const proxies = ProxyUtils.parse(input);
+                const { result, errors } = captureErrors(() =>
+                    loadProducedYaml(target, proxies, {
+                        'include-unsupported-proxy': true,
+                    }),
+                );
+                expect(result.proxies).to.have.length(2);
+                expectSubset(result.proxies[1], {
+                    name: 'Trojan h2c',
+                    type: 'trojan',
+                    network: 'grpc',
+                    tls: false,
+                    'grpc-opts': { 'grpc-service-name': 'plain' },
+                });
+                expect(errors).to.be.empty;
+            });
+        }
+
+        it('preserves h2c and TLS in sing-box', function () {
+            const { outbounds } = loadProducedJson(
+                'sing-box',
+                ProxyUtils.parse(input),
+            );
+            expect(outbounds).to.have.length(2);
+            const [secure, cleartext] = outbounds;
+            expectSubset(secure, {
+                tag: 'Trojan TLS',
+                type: 'trojan',
+                tls: { enabled: true, server_name: 'sni.example.com' },
+                transport: { type: 'grpc', service_name: 'secure' },
+            });
+            expectSubset(cleartext, {
+                tag: 'Trojan h2c',
+                type: 'trojan',
+                transport: { type: 'grpc', service_name: 'plain' },
+            });
+            expect(cleartext).not.to.have.property('tls');
         });
     });
 
@@ -6290,6 +6476,80 @@ describe('Proxy structured producers', function () {
         expectSubset(external[0], {
             type: 'http',
             name: 'JSON HTTP',
+        });
+    });
+
+    for (const [description, reality] of [
+        ['Reality inheritance', {}],
+        [
+            'an explicit empty Reality public key',
+            { 'reality-opts': { 'public-key': '' } },
+        ],
+        [
+            'an explicit Reality public key',
+            {
+                'reality-opts': {
+                    'public-key': 'download-pubkey',
+                    'short-id': 'cd',
+                },
+            },
+        ],
+    ]) {
+        it(`preserves ${description} for the download in Mihomo XHTTP YAML`, function () {
+            const downloadSettings = {
+                server: 'download.example.com',
+                port: 8443,
+                tls: true,
+                path: '/download',
+                ...reality,
+            };
+            const parsed = ProxyUtils.parse(`proxies:
+  - name: XHTTP Reality
+    type: vless
+    server: upload.example.com
+    port: 443
+    uuid: ${UUID}
+    network: xhttp
+    tls: true
+    reality-opts: {public-key: upload-pubkey, short-id: ab}
+    xhttp-opts:
+      path: /xhttp
+      mode: stream-up
+      download-settings: ${JSON.stringify(downloadSettings)}
+`);
+            const { proxies } = loadProducedYaml('Mihomo', parsed);
+
+            expect(proxies).to.have.length(1);
+            expect(proxies[0]['xhttp-opts']['download-settings']).to.deep.equal(
+                downloadSettings,
+            );
+            expect(proxies[0]).to.not.have.property('_mihomo_xhttp_download');
+        });
+    }
+
+    it('disables inherited Reality in Mihomo when a VLESS XHTTP URI specifies download TLS', function () {
+        const extra = encodeURIComponent(
+            JSON.stringify({
+                downloadSettings: {
+                    address: 'download.example.com',
+                    port: 8443,
+                    security: 'tls',
+                    xhttpSettings: { path: '/download' },
+                },
+            }),
+        );
+        const parsed = ProxyUtils.parse(
+            `vless://${UUID}@upload.example.com:443?type=xhttp&mode=stream-up&security=reality&pbk=upload-pubkey&sid=ab&extra=${extra}#XHTTP%20Reality`,
+        );
+        const { proxies } = loadProducedYaml('Mihomo', parsed);
+
+        expect(proxies).to.have.length(1);
+        expect(proxies[0]['xhttp-opts']['download-settings']).to.deep.equal({
+            server: 'download.example.com',
+            port: 8443,
+            tls: true,
+            path: '/download',
+            'reality-opts': { 'public-key': '' },
         });
     });
 

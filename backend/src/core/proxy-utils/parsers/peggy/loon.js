@@ -1,4 +1,8 @@
+import { Buffer } from 'buffer';
 import peggy from 'peggy';
+import { getLoonGrpcSettings, LOON_TROJAN_GRPC_H2C } from '../../loon-grpc';
+import { getLoonXhttpAlpnSettings, setLoonXhttpOption } from '../../loon-xhttp';
+
 const grammars = String.raw`
 // global initializer
 {{
@@ -19,8 +23,16 @@ const grammars = String.raw`
     const proxy = {};
     const obfs = {};
     const transport = {};
+    const xhttpOpts = {};
+    const vlessEncryption = {};
     const shadowTLS = {};
     const $ = {};
+
+    function setXhttpAlpn(endpoint, isDownload = false) {
+        const { protocols, httpVersion } = options.getLoonXhttpAlpnSettings(endpoint, isDownload);
+        // An explicit default keeps other formats from inheriting the upload ALPN.
+        endpoint.alpn = protocols.length ? protocols : [httpVersion];
+    }
 
     function handleTransport() {
         if (transport.type === "tcp") { /* do nothing */ }
@@ -32,6 +44,41 @@ const grammars = String.raw`
             proxy.network = "http";
             $set(proxy, "http-opts.path", transport.path);
             $set(proxy, "http-opts.headers.Host", transport.host);
+        } else if (transport.type === "grpc") {
+            if (proxy.type === "vmess" && proxy.alterId !== 0) {
+                throw new Error("VMess gRPC requires AEAD");
+            }
+            proxy.network = "grpc";
+            proxy.udp ??= false;
+            const { "service-name": serviceName, mode, host } = transport;
+            if (serviceName != null) $set(proxy, "grpc-opts.grpc-service-name", serviceName);
+            if (mode != null) $set(proxy, "grpc-opts._grpc-type", mode);
+            if (host != null) $set(proxy, "grpc-opts._grpc-authority", host);
+            const { tls, maxStreams } = options.getLoonGrpcSettings(
+                proxy, proxy.alpn?.join(","), transport["mux-max-streams"]
+            );
+            proxy.tls = tls;
+            if (proxy.type === "trojan" && tls === false) {
+                proxy[options.LOON_TROJAN_GRPC_H2C] = true;
+            }
+            if (maxStreams != null) proxy._loon_grpc_mux_max_streams = maxStreams;
+        } else if (transport.type === "xhttp") {
+            if (proxy.type === "vmess" && proxy.alterId !== 0) {
+                throw new Error("VMess XHTTP requires AEAD");
+            }
+            proxy.network = "xhttp";
+            proxy.udp ??= false;
+            setXhttpAlpn(proxy);
+            if (transport.path != null) xhttpOpts.path = transport.path;
+            if (transport.host != null) xhttpOpts.host = transport.host;
+            const download = xhttpOpts["download-settings"];
+            if (download) {
+                download.tls ??= Boolean(download["reality-opts"]?.["public-key"]);
+                setXhttpAlpn(download, true);
+                const fingerprint = loonClientFingerprint(download._loon_tls_profile);
+                if (fingerprint) download["client-fingerprint"] = fingerprint;
+            }
+            proxy["xhttp-opts"] = xhttpOpts;
         }
     }
 
@@ -72,7 +119,7 @@ const grammars = String.raw`
     }
 }
 
-start = (shadowsocksr/shadowsocks/vmess/vless/trojan/https/http/socks5/hysteria2/anytls) {
+start = (shadowsocksr/shadowsocks/vmess/vless/trojan/https/http/socks5/hysteria2/anytls/tailscale/snell/mieru) {
     return proxy;
 }
 
@@ -93,17 +140,22 @@ shadowsocks = tag equals "shadowsocks"i address method password (obfs_typev obfs
     }
     handleShadowTLS();
 }
-vmess = tag equals "vmess"i address vmess_method uuid (transport/transport_host/transport_path/over_tls/tls_name/sni/tls_verification/tls_cert_sha256/tls_pubkey_sha256/tls_profile/alpn/vmess_alterId/fast_open/udp_relay/ip_mode/public_key/short_id/block_quic/others)* {
+vmess = tag equals "vmess"i address vmess_method uuid (grpc_transport/xhttp_transport/transport/transport_host/transport_path/grpc_option/xhttp_option/over_tls/tls_name/sni/tls_verification/tls_cert_sha256/tls_pubkey_sha256/tls_profile/alpn/vmess_alterId/fast_open/udp_relay/ip_mode/public_key/short_id/block_quic/others)* {
     proxy.type = "vmess";
     proxy.cipher = proxy.cipher || "auto";
     proxy.alterId = proxy.alterId || 0;
     handleTransport();
 }
-vless = tag equals "vless"i address uuid (transport/transport_host/transport_path/over_tls/tls_name/sni/tls_verification/tls_cert_sha256/tls_pubkey_sha256/tls_profile/alpn/fast_open/udp_relay/ip_mode/flow/public_key/short_id/block_quic/others)* {
+vless = tag equals "vless"i address uuid (grpc_transport/xhttp_transport/transport/transport_host/transport_path/grpc_option/xhttp_option/over_tls/tls_name/sni/tls_verification/tls_cert_sha256/tls_pubkey_sha256/tls_profile/alpn/fast_open/udp_relay/ip_mode/flow/vless_encryption/public_key/short_id/block_quic/others)* {
     proxy.type = "vless";
+    const { mode, rtt, padding, "public-keys": publicKeys } = vlessEncryption;
+    if (mode && mode !== "none") {
+        if (!publicKeys) throw new Error("VLESS encryption requires public keys");
+        proxy.encryption = ["mlkem768x25519plus", mode, rtt || "0rtt", padding, publicKeys].filter(Boolean).join(".");
+    }
     handleTransport();
 }
-trojan = tag equals "trojan"i address password (transport/transport_host/transport_path/over_tls/tls_name/sni/tls_verification/tls_cert_sha256/tls_pubkey_sha256/tls_profile/alpn/fast_open/udp_relay/ip_mode/public_key/short_id/block_quic/others)* {
+trojan = tag equals "trojan"i address password (grpc_transport/xhttp_transport/transport/transport_host/transport_path/grpc_option/xhttp_option/over_tls/tls_name/sni/tls_verification/tls_cert_sha256/tls_pubkey_sha256/tls_profile/alpn/fast_open/udp_relay/ip_mode/public_key/short_id/block_quic/others)* {
     proxy.type = "trojan";
     handleTransport();
 }
@@ -111,7 +163,7 @@ anytls = tag equals "anytls"i address password (transport/transport_host/transpo
     proxy.type = "anytls";
     handleTransport();
 }
-hysteria2 = tag equals "hysteria2"i address password (tls_name/sni/tls_verification/tls_cert_sha256/tls_pubkey_sha256/tls_profile/alpn/udp_relay/fast_open/download_bandwidth/server_ports/hop_interval/salamander_password/ecn/ip_mode/block_quic/others)* {
+hysteria2 = tag equals "hysteria2"i address password (tls_name/sni/tls_verification/tls_cert_sha256/tls_pubkey_sha256/tls_profile/alpn/udp_relay/fast_open/download_bandwidth/server_ports/hop_interval/hysteria2_obfs_password/ecn/ip_mode/block_quic/others)* {
     proxy.type = "hysteria2";
 }
 https = tag equals "https"i address (username password)? (tls_name/sni/tls_verification/tls_cert_sha256/tls_pubkey_sha256/tls_profile/alpn/fast_open/udp_relay/ip_mode/block_quic/others)* {
@@ -124,6 +176,38 @@ http = tag equals "http"i address (username password)? (fast_open/udp_relay/ip_m
 socks5 = tag equals "socks5"i address (username password)? (over_tls/tls_name/sni/tls_verification/tls_cert_sha256/tls_pubkey_sha256/tls_profile/alpn/fast_open/udp_relay/ip_mode/block_quic/others)* {
     proxy.type = "socks5";
 }
+tailscale = tag equals "tailscale"i (tailscale_string/tailscale_bool/tailscale_mtu/idle_session_timeout/udp_relay/block_quic/others)* {
+    proxy.type = "tailscale";
+    if (proxy["exit-node"] === "auto") proxy["exit-node"] = "auto:any";
+    if (proxy["exit-node"] === "none") proxy["exit-node"] = "";
+}
+snell = tag equals ("snell"i/"opensnell"i) address snell_positional_psk? (snell_psk/snell_version/snell_obfs/obfs_host/obfs_uri/udp_relay/ip_mode/block_quic/others)* {
+    if (!proxy.psk) throw new Error("Missing Snell PSK");
+    proxy.type = "snell";
+    proxy.version ??= 4;
+    proxy.udp ??= false;
+    if (obfs.type === "http") {
+        proxy["obfs-opts"] = { mode: obfs.type, host: obfs.host, path: obfs.path };
+    }
+}
+mieru = tag equals "mieru"i address comma user:option_value comma pass:option_value (udp_relay/ip_mode/block_quic/mieru_traffic_pattern/others)* {
+    proxy.type = "mieru";
+    proxy.transport = "TCP";
+    proxy.username = user;
+    proxy.password = pass;
+    proxy.udp ??= false;
+}
+
+tailscale_string = comma key:("auth-key"/"control-url"/"hostname"/"exit-node"/"path-mode"/"ip-mode") equals value:(
+    '"' match:$[^"]* '"' { return match; }
+    / match:$[^,"]* { return match.trim(); }
+) {
+    if (value !== "" || key === "exit-node") {
+        proxy[key === "ip-mode" ? "ip-version" : key] = value;
+    }
+}
+tailscale_bool = comma key:("accept-routes"/"accept-dns"/"magic-dns") equals flag:bool { proxy[key] = flag; }
+tailscale_mtu = comma "mtu" equals match:$[0-9]+ { proxy.mtu = Number(match); }
 
 address = comma server:server comma port:port {
     proxy.server = server;
@@ -202,13 +286,27 @@ obfs_ss = comma "obfs-name" equals type:("http"/"tls") { obfs.type = type; }
 obfs_ssr = comma "obfs" equals type:("plain"/"http_simple"/"http_post"/"random_head"/"tls1.2_ticket_auth"/"tls1.2_ticket_fastauth") { obfs.type = type; }
 obfs_ssr_param = comma "obfs-param" equals match:$[^,]+ { proxy["obfs-param"] = match; }
 
-obfs_host = comma "obfs-host" equals match:[^,]+ { obfs.host = match.join("").replace(/^"(.*)"$/, '$1'); }
-obfs_uri = comma "obfs-uri" equals uri:uri { obfs.path = uri; }
-uri = $[^,]+
+obfs_host = comma "obfs-host" equals value:option_value { obfs.host = value; }
+obfs_uri = comma "obfs-uri" equals value:option_value { obfs.path = value; }
+
+snell_positional_psk = comma psk:quoted_value { proxy.psk = psk; }
+snell_psk = comma "psk" equals psk:option_value { proxy.psk = psk; }
+snell_version = comma "version" equals version:$[0-9]+ { proxy.version = Number(version); }
+snell_obfs = comma ("obfs-name"/"obfs") equals type:("none"/"http") { obfs.type = type; }
 
 transport = comma "transport" equals type:("tcp"/"ws"/"http") { transport.type = type; }
-transport_host = comma "host" equals match:[^,]+ { transport.host = match.join("").replace(/^"(.*)"$/, '$1'); }
-transport_path = comma "path" equals path:uri { transport.path = path; }
+transport_host = comma "host" equals value:option_value { transport.host = value; }
+transport_path = comma "path" equals value:option_value { transport.path = value; }
+
+grpc_transport = comma "transport" equals "grpc" { transport.type = "grpc"; }
+grpc_option = comma "grpc-" key:("service-name"/"mode"/"mux-max-streams") equals value:option_value {
+    transport[key] = value;
+}
+
+xhttp_transport = comma "transport" equals "xhttp" { transport.type = "xhttp"; }
+xhttp_option = comma "xhttp-" key:$[a-z0-9-]+ equals value:option_value {
+    options.setLoonXhttpOption(xhttpOpts, key, value);
+}
 
 ssr_protocol = comma "protocol" equals protocol:("origin"/"auth_sha1_v4"/"auth_aes128_md5"/"auth_aes128_sha1"/"auth_chain_a"/"auth_chain_b") { proxy.protocol = protocol; }
 ssr_protocol_param = comma "protocol-param" equals param:$[^=,]+ { proxy["protocol-param"] = param; }
@@ -232,7 +330,7 @@ tls_profile = comma "tls-profile" equals match:[^,]+ {
     const clientFingerprint = loonClientFingerprint(tlsProfile);
     if (clientFingerprint) proxy["client-fingerprint"] = clientFingerprint;
 }
-alpn = comma "alpn" equals '"' match:$[^"]* '"' {
+alpn = comma "alpn" equals match:option_value {
     const values = match
         .split(",")
         .map((item) => item.trim())
@@ -241,8 +339,11 @@ alpn = comma "alpn" equals '"' match:$[^"]* '"' {
 }
 
 flow = comma "flow" equals match:[^,]+ { proxy["flow"] = match.join("").replace(/^"(.*)"$/, '$1'); }
+vless_encryption = comma "encryption-" key:("mode"/"rtt"/"public-keys"/"padding") equals value:option_value {
+    vlessEncryption[key] = value;
+}
 public_key = comma "public-key" equals match:[^,]+ { proxy["reality-opts"] = proxy["reality-opts"] || {}; proxy["reality-opts"]["public-key"] = match.join("").replace(/^"(.*)"$/, '$1'); }
-short_id = comma "short-id" equals match:[^,]+ { proxy["reality-opts"] = proxy["reality-opts"] || {}; proxy["reality-opts"]["short-id"] = match.join("").replace(/^"(.*)"$/, '$1'); }
+short_id = comma "short-id" equals value:option_value { proxy["reality-opts"] = proxy["reality-opts"] || {}; proxy["reality-opts"]["short-id"] = value; }
 
 fast_open = comma "fast-open" equals flag:bool { proxy.tfo = flag; }
 udp_relay = comma "udp" equals flag:bool { proxy.udp = flag; }
@@ -252,7 +353,18 @@ ecn = comma "ecn" equals flag:bool { proxy.ecn = flag; }
 download_bandwidth = comma "download-bandwidth" equals match:[^,]+ { proxy.down = match.join(""); }
 server_ports = comma "server-ports" equals '"' match:$[^"]+ '"' { proxy.ports = match.trim().replace(/\s*-\s*/g, "-").replace(/\s*,\s*/g, ","); }
 hop_interval = comma "hop-interval" equals match:$[0-9]+ { proxy["hop-interval"] = parseInt(match, 10); }
-salamander_password = comma "salamander-password" equals match:[^,]+ { proxy['obfs-password'] = match.join(""); proxy.obfs = 'salamander'; }
+hysteria2_obfs_password = comma key:("gecko-password-base64"/"gecko-password"/"salamander-password") equals value:option_value {
+    if (obfs.passwordKey && obfs.passwordKey !== key) {
+        throw new Error("Loon Hysteria 2 obfuscation password options are mutually exclusive");
+    }
+    obfs.passwordKey = key;
+    proxy.obfs = key === "salamander-password" ? "salamander" : "gecko";
+    proxy["obfs-password"] = key === "gecko-password-base64" ? options.decodeGeckoPassword(value) : value;
+}
+
+mieru_traffic_pattern = comma "traffic-pattern" equals value:option_value {
+    if (value) proxy["traffic-pattern"] = value;
+}
 
 block_quic = comma "block-quic" equals flag:bool { if(flag) proxy["block-quic"] = "on"; else proxy["block-quic"] = "off"; }
 
@@ -271,16 +383,41 @@ server_dns = comma "server-dns" equals value:(
 }
 
 tag = match:[^=,]* { proxy.name = match.join("").trim(); }
+quoted_value = '"' match:$[^"]* '"' { return match; }
+option_value = quoted_value / match:$[^,"]* { return match.trim(); }
 comma = _ "," _
 equals = _ "=" _
 _ = [ \r\t]*
 bool = b:("true"/"false") { return b === "true" }
 others = server_dns / (comma [^=,]+ equals [^=,]+)
 `;
+
+function decodeGeckoPassword(value) {
+    const bytes = Buffer.from(value, 'base64');
+    const password = bytes.toString('utf8');
+    if (
+        bytes.toString('base64') !== value ||
+        !bytes.equals(Buffer.from(password, 'utf8'))
+    ) {
+        throw new Error('Invalid Loon Hysteria 2 gecko-password-base64');
+    }
+    return password;
+}
+
 let parser;
 export default function getParser() {
     if (!parser) {
-        parser = peggy.generate(grammars);
+        const generated = peggy.generate(grammars);
+        parser = {
+            parse: (input) =>
+                generated.parse(input, {
+                    getLoonGrpcSettings,
+                    LOON_TROJAN_GRPC_H2C,
+                    getLoonXhttpAlpnSettings,
+                    setLoonXhttpOption,
+                    decodeGeckoPassword,
+                }),
+        };
     }
     return parser;
 }
